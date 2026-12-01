@@ -1400,6 +1400,356 @@ plot_memory_curves(ax, {"Recurrent": recurrent_memory, "LSTM": lstm_memory})
 plt.show()
 ```
 
+## Transformer Layer
+
+```{python}
+def scaled_dot_product_attention(
+    queries: ArrayLike,
+    keys: ArrayLike,
+    values: ArrayLike,
+    mask: Optional[ArrayLike] = None,
+) -> Tuple[ArrayLike, ArrayLike]:
+    """Attention of every query over all the keys, used for mixing the values.
+
+    Args:
+        queries: array with shape (..., time_queries, key_units).
+        keys: array with shape (..., time_keys, key_units).
+        values: array with shape (..., time_keys, value_units).
+        mask: boolean array broadcastable to (..., time_queries, time_keys),
+            False where a query must not attend to a key. Defaults to None.
+
+    Returns:
+        output, attention_weights: mixed values with shape
+            (..., time_queries, value_units) and attention weights with shape
+            (..., time_queries, time_keys).
+    """
+    dk = keys.shape[-1]
+    QK = jnp.matmul(queries, jnp.swapaxes(keys, -1, -2))
+    scaled_logits = QK / jnp.sqrt(dk)
+    if mask is not None:
+        scaled_logits = jnp.where(mask, scaled_logits, -1e9)
+    attention_weights = softmax(scaled_logits)
+    output = jnp.matmul(attention_weights, values)
+    return output, attention_weights
+
+
+def layer_normalization(
+    gain_init_method: Callable, bias_init_method: Callable, eps: float = 1e-6
+) -> Tuple[Callable, ...]:
+    """Layer normalization over the last axis followed by a learned gain and bias.
+
+    Args:
+        gain_init_method: initializer for the gain.
+        bias_init_method: initializer for the bias.
+        eps: constant added for numerical stability. Defaults to 1e-6.
+
+    Returns:
+        init_params, forward: functions for initialising the parameters and
+            computing the normalized output.
+    """
+
+    @partial(jit, static_argnums=(0,))
+    def init_params(units: int, prngkey: KeyArray) -> Dict[str, ArrayLike]:
+        """Initialize gain and bias.
+
+        Args:
+            units: size of the last axis of the input.
+            prngkey: key for pseudo-random number generator.
+
+        Returns:
+            params: dictionary with gain and bias.
+        """
+        gain_key, bias_key = random.split(prngkey)
+        params = {
+            "gain": gain_init_method(
+                init_state=((units,), None),
+                random_key=gain_key,
+            ),
+            "bias": bias_init_method(
+                init_state=((units,), None),
+                random_key=bias_key,
+            ),
+        }
+        return params
+
+    @jit
+    def forward(
+        X: ArrayLike, current_params: Dict[str, ArrayLike], random_state: KeyArray
+    ) -> ArrayLike:
+        """Normalize the input.
+
+        Args:
+            X: input with shape (..., units).
+            current_params: dictionary of parameters.
+            random_state: key for pseudo-random number generator.
+
+        Returns:
+            theta: output with the same shape as X.
+        """
+        mean = jnp.mean(X, axis=-1, keepdims=True)
+        variance = jnp.var(X, axis=-1, keepdims=True)
+        theta = (X - mean) / jnp.sqrt(variance + eps)
+        theta = (theta * current_params["gain"]) + current_params["bias"]
+        return theta
+
+    return init_params, forward
+
+
+def multi_head_attention(
+    weights_init_method: Callable, bias_init_method: Callable, n_heads: int
+) -> Tuple[Callable, ...]:
+    """Multi-head self-attention over the time axis.
+
+    Args:
+        weights_init_method: initializer for the weights of the projections.
+        bias_init_method: initializer for the bias of the projections.
+        n_heads: number of attention heads.
+
+    Returns:
+        init_params, forward: functions for initialising the parameters and
+            computing the attended sequence.
+    """
+    dense_init_params, dense_forward = dense(
+        weights_init_method=weights_init_method,
+        bias_init_method=bias_init_method,
+    )
+
+    @partial(jit, static_argnums=(0,))
+    def init_params(units: int, prngkey: KeyArray) -> Dict[str, Any]:
+        """Initialize the projections of queries, keys, values and output.
+
+        Args:
+            units: size of the last axis of input and output, a multiple of n_heads.
+            prngkey: key for pseudo-random number generator.
+
+        Returns:
+            params: dictionary with the parameters of each projection.
+        """
+        if units % n_heads != 0:
+            raise ValueError(f"units ({units}) must be a multiple of n_heads ({n_heads})")
+        queries_key, keys_key, values_key, output_key = random.split(prngkey, 4)
+        params = {
+            "queries": dense_init_params(units, units, queries_key),
+            "keys": dense_init_params(units, units, keys_key),
+            "values": dense_init_params(units, units, values_key),
+            "output": dense_init_params(units, units, output_key),
+        }
+        return params
+
+    @jit
+    def forward(
+        X: ArrayLike,
+        current_params: Dict[str, Any],
+        random_state: KeyArray,
+        mask: Optional[ArrayLike] = None,
+    ) -> Tuple[ArrayLike, ArrayLike]:
+        """Compute the self-attention of the sequence.
+
+        Args:
+            X: input with shape (batch, time, units).
+            current_params: dictionary of parameters.
+            random_state: key for pseudo-random number generator.
+            mask: boolean array broadcastable to (batch, time, time), shared by all
+                heads, False where a time step must not attend to another.
+                Defaults to None.
+
+        Returns:
+            theta, attention_weights: output with shape (batch, time, units) and
+                attention weights with shape (batch, n_heads, time, time).
+        """
+        queries = dense_forward(
+            X=X,
+            current_params=current_params["queries"],
+            random_state=random_state,
+        )
+        keys = dense_forward(
+            X=X,
+            current_params=current_params["keys"],
+            random_state=random_state,
+        )
+        values = dense_forward(
+            X=X,
+            current_params=current_params["values"],
+            random_state=random_state,
+        )
+        head_units = X.shape[-1] // n_heads
+        head_outputs, head_weights = [], []
+        for head in range(n_heads):
+            columns = slice(head * head_units, (head + 1) * head_units)
+            output, weights = scaled_dot_product_attention(
+                queries=queries[..., columns],
+                keys=keys[..., columns],
+                values=values[..., columns],
+                mask=mask,
+            )
+            head_outputs.append(output)
+            head_weights.append(weights)
+        concatenated_heads = jnp.concatenate(head_outputs, axis=-1)
+        attention_weights = jnp.stack(head_weights, axis=-3)
+        theta = dense_forward(
+            X=concatenated_heads,
+            current_params=current_params["output"],
+            random_state=random_state,
+        )
+        return theta, attention_weights
+
+    return init_params, forward
+
+
+def positional_encoding(time_steps: int, units: int) -> ArrayLike:
+    """Encoding of the position of each time step, added to the input of the
+    first transformer layer.
+
+    Args:
+        time_steps: length of the sequences.
+        units: size of the last axis of the sequences.
+
+    Returns:
+        encoding: array with shape (time_steps, units).
+    """
+    raise NotImplementedError
+
+
+def transformer(
+    weights_init_method: Callable,
+    bias_init_method: Callable,
+    gain_init_method: Callable,
+    n_heads: int,
+    feedforward_units: int,
+    hidden_link_function: Callable,
+) -> Tuple[Callable, ...]:
+    """Transformer (encoder) layer made of multi-head self-attention and a
+    position-wise feed-forward network, each with residual connection and
+    layer normalization.
+
+    Args:
+        weights_init_method: initializer for the weights.
+        bias_init_method: initializer for the biases.
+        gain_init_method: initializer for the gains of the layer normalizations.
+        n_heads: number of attention heads.
+        feedforward_units: number of hidden units of the feed-forward network.
+        hidden_link_function: activation of the hidden layer of the feed-forward network.
+
+    Returns:
+        init_params, forward: functions for initialising the parameters and
+            computing the transformed sequence.
+    """
+    attention_init_params, attention_forward = multi_head_attention(
+        weights_init_method=weights_init_method,
+        bias_init_method=bias_init_method,
+        n_heads=n_heads,
+    )
+    layer_normalization_init_params, layer_normalization_forward = layer_normalization(
+        gain_init_method=gain_init_method,
+        bias_init_method=bias_init_method,
+    )
+    dense_init_params, dense_forward = dense(
+        weights_init_method=weights_init_method,
+        bias_init_method=bias_init_method,
+    )
+
+    @partial(jit, static_argnums=(0,))
+    def init_params(units: int, prngkey: KeyArray) -> Dict[str, Any]:
+        """Initialize attention, feed-forward network and layer normalizations.
+
+        Args:
+            units: size of the last axis of input and output, a multiple of n_heads.
+            prngkey: key for pseudo-random number generator.
+
+        Returns:
+            params: dictionary with the parameters of each sub-layer.
+        """
+        raise NotImplementedError
+
+    @jit
+    def forward(
+        X: ArrayLike,
+        current_params: Dict[str, Any],
+        random_state: KeyArray,
+        mask: Optional[ArrayLike] = None,
+    ) -> Tuple[ArrayLike, ArrayLike]:
+        """Transform the sequence.
+
+        Args:
+            X: input with shape (batch, time, units).
+            current_params: dictionary of parameters.
+            random_state: key for pseudo-random number generator.
+            mask: boolean array broadcastable to (batch, time, time), shared by all
+                heads, False where a time step must not attend to another.
+                Defaults to None.
+
+        Returns:
+            theta, attention_weights: output with shape (batch, time, units) and
+                attention weights with shape (batch, n_heads, time, time).
+        """
+        raise NotImplementedError
+
+    return init_params, forward
+```
+
+```{python}
+def plot_heatmap(ax: Any, matrix: ArrayLike, title: str, **imshow_kwargs: Any) -> Any:
+    """Heatmap of a matrix with a colorbar."""
+    image = ax.imshow(np.asarray(matrix), interpolation="nearest", **imshow_kwargs)
+    ax.set_title(title)
+    plt.colorbar(image, ax=ax, fraction=0.046, pad=0.04)
+    return ax
+
+
+def visualize_attention_weights(attention_weights: ArrayLike, figsize: Tuple[int, int] = (16, 4)) -> Any:
+    """Attention weights of each head, queries on the rows and keys on the columns.
+
+    Args:
+        attention_weights: array with shape (n_heads, time, time).
+        figsize: size of the figure. Defaults to (16, 4).
+
+    Returns:
+        fig: the generated figure.
+    """
+    n_heads = attention_weights.shape[0]
+    fig, axs = plt.subplots(1, n_heads, figsize=figsize, squeeze=False)
+    for head, ax in enumerate(axs[0]):
+        plot_heatmap(ax, attention_weights[head], f"Head {head + 1}", cmap=CMAP, vmin=0, vmax=1)
+        ax.set_xlabel("Key Time Step")
+        ax.set_ylabel("Query Time Step")
+    plt.tight_layout()
+    return fig
+```
+
+```{python}
+#| eval: false
+TOY_TIME_STEPS, TOY_UNITS, TOY_HEADS = 16, 8, 4
+
+encoding = positional_encoding(TOY_TIME_STEPS, TOY_UNITS)
+limit = float(jnp.max(jnp.abs(encoding)))
+
+fig, ax = plt.subplots(1, 1, figsize=(8, 4))
+plot_heatmap(ax, encoding.T, "Positional Encoding", cmap=CMAP, vmin=-limit, vmax=limit, aspect="auto")
+ax.set_xlabel("Time")
+ax.set_ylabel("Unit")
+plt.show()
+```
+
+```{python}
+#| eval: false
+transformer_init_params, transformer_forward = transformer(
+    weights_init_method=random_gaussian,
+    bias_init_method=zeros,
+    gain_init_method=ones,
+    n_heads=TOY_HEADS,
+    feedforward_units=32,
+    hidden_link_function=relu,
+)
+transformer_params = transformer_init_params(TOY_UNITS, random.PRNGKey(3))
+toy_sequence = random.normal(random.PRNGKey(4), (1, TOY_TIME_STEPS, TOY_UNITS)) + encoding
+
+_, toy_attention_weights = transformer_forward(
+    X=toy_sequence, current_params=transformer_params, random_state=None
+)
+fig = visualize_attention_weights(toy_attention_weights[0])
+plt.show()
+```
+
 # Datasets
 
 ## MNIST
@@ -2670,6 +3020,283 @@ fig, axs = visualize_classifier_performance(
     embedding_test=rnn_embedding,
     loss="Categorical Cross-Entropy",
     history=rnn_history,
+    embedding_title="Hidden Layer 1",
+)
+plt.show()
+```
+
+## Transformer
+
+```{python}
+def transformer_network(
+    transformer_layers: int,
+    model_units: int,
+    n_heads: int,
+    feedforward_units: int,
+    layers: Tuple[int, ...],
+    weights_init_method: Callable,
+    bias_init_method: Callable,
+    gain_init_method: Callable,
+    hidden_link_function: Callable,
+    link_function: Callable,
+    loss_function: Callable,
+    prngkey: KeyArray,
+    reg_type: str = "l2",
+    reg_strength: float = 0.01,
+) -> Tuple[Callable, ...]:
+    """Stack of transformer layers followed by a multilayer perceptron, mapping a
+    sequence to a single prediction.
+
+    Args:
+        transformer_layers: number of stacked transformer layers.
+        model_units: size of the representation of each time step inside the
+            transformer layers, a multiple of n_heads.
+        n_heads: number of attention heads of each transformer layer.
+        feedforward_units: number of hidden units of the feed-forward network
+            of each transformer layer.
+        layers: number of hidden units of each hidden layer of the perceptron.
+        weights_init_method: initializer for the weights of every layer.
+        bias_init_method: initializer for the bias of every layer.
+        gain_init_method: initializer for the gains of the layer normalizations.
+        hidden_link_function: activation applied after every hidden layer of the
+            feed-forward networks and of the perceptron.
+        link_function: inverse link function applied to the output layer.
+        loss_function: loss comparing targets and predictions, taking y and yhat.
+        prngkey: key for pseudo-random number generator used for initialisation.
+        reg_type: penalty applied to the weights, either "l1" (lasso) or "l2"
+            (ridge). Defaults to "l2".
+        reg_strength: multiplier of the regularization penalty. Defaults to 0.01.
+
+    Returns:
+        init_params, forward, compute_loss, backward, extract_embedding: functions
+            for initialising the parameters, computing predictions, computing the
+            loss, computing loss and gradients and computing the activations of
+            a hidden layer.
+    """
+    layer_keys = random.split(prngkey, transformer_layers + 2)
+
+    projection_init_params, projection_forward = dense(
+        weights_init_method=weights_init_method,
+        bias_init_method=bias_init_method,
+    )
+    transformer_init_params, transformer_forward = transformer(
+        weights_init_method=weights_init_method,
+        bias_init_method=bias_init_method,
+        gain_init_method=gain_init_method,
+        n_heads=n_heads,
+        feedforward_units=feedforward_units,
+        hidden_link_function=hidden_link_function,
+    )
+    mlp_init_params, mlp_forward, _, _, mlp_extract_embedding = multilayer_perceptron(
+        layers=layers,
+        weights_init_method=weights_init_method,
+        bias_init_method=bias_init_method,
+        hidden_link_function=hidden_link_function,
+        link_function=link_function,
+        loss_function=loss_function,
+        prngkey=layer_keys[-1],
+        reg_type=reg_type,
+        reg_strength=reg_strength,
+    )
+    reg_function = get_regularizer(reg_type)
+
+    def select_weights(params: Any) -> list:
+        """Collect the weight matrices from a nested dictionary of parameters."""
+        if not isinstance(params, dict):
+            return []
+        return [
+            weights
+            for key, value in params.items()
+            for weights in (
+                [value] if str(key).startswith("weights") else select_weights(value)
+            )
+        ]
+
+    def init_params(features_shape: int, output_units: int) -> Dict[str, Any]:
+        """Initialize the input projection, the transformer layers and the perceptron.
+
+        Args:
+            features_shape: number of features at each time step.
+            output_units: number of outputs.
+
+        Returns:
+            params: dictionary with the parameters of the input projection, of
+                each transformer layer and of the perceptron. Weight matrices
+                are stored under keys starting with "weights".
+        """
+        raise NotImplementedError
+
+    @jit
+    def encode(
+        X: ArrayLike, current_params: Dict[str, Any], random_state: KeyArray
+    ) -> ArrayLike:
+        """Represent each sequence as a single vector.
+
+        Args:
+            X: input with shape (batch, time, features).
+            current_params: dictionary of parameters.
+            random_state: key for pseudo-random number generator.
+
+        Returns:
+            theta: representation of each sequence, with shape (batch, model_units).
+        """
+        raise NotImplementedError
+
+    @partial(jit, static_argnames=("target_layer",))
+    def extract_embedding(
+        X: ArrayLike,
+        current_params: Dict[str, Any],
+        target_layer: int,
+        random_state: KeyArray,
+    ) -> ArrayLike:
+        """Compute the activations of a hidden layer.
+
+        Args:
+            X: input with shape (batch, time, features).
+            current_params: dictionary of parameters.
+            target_layer: number of hidden layers of the perceptron to apply, 0
+                returns the representation computed by encode.
+            random_state: key for pseudo-random number generator.
+
+        Returns:
+            theta: activations of the target layer.
+        """
+        theta = encode(X=X, current_params=current_params, random_state=random_state)
+        return mlp_extract_embedding(
+            X=theta,
+            current_params=current_params["mlp"],
+            target_layer=target_layer,
+            random_state=random_state,
+        )
+
+    @jit
+    def forward(
+        X: ArrayLike, current_params: Dict[str, Any], random_state: KeyArray
+    ) -> ArrayLike:
+        """Compute the predictions.
+
+        Args:
+            X: input with shape (batch, time, features).
+            current_params: dictionary of parameters.
+            random_state: key for pseudo-random number generator.
+
+        Returns:
+            yhat: predictions with shape (batch, output_units).
+        """
+        theta = encode(X=X, current_params=current_params, random_state=random_state)
+        return mlp_forward(
+            X=theta, current_params=current_params["mlp"], random_state=random_state
+        )
+
+    @jit
+    def compute_loss(
+        X: ArrayLike,
+        y: ArrayLike,
+        current_params: Dict[str, Any],
+        random_state: KeyArray,
+    ) -> ArrayLike:
+        """Compute the loss plus the penalty on the weights.
+
+        Args:
+            X: input with shape (batch, time, features).
+            y: targets with batch along the first axis.
+            current_params: dictionary of parameters.
+            random_state: key for pseudo-random number generator.
+
+        Returns:
+            loss: loss plus the penalty on the weights of every layer.
+        """
+        yhat = forward(X=X, current_params=current_params, random_state=random_state)
+        raw_loss = loss_function(y=y, yhat=yhat)
+        reg_loss = reg_function(params=select_weights(current_params)) * reg_strength
+        return raw_loss + reg_loss
+
+    @jit
+    def backward(
+        X: ArrayLike,
+        y: ArrayLike,
+        current_params: Dict[str, Any],
+        random_state: KeyArray,
+    ) -> Tuple[ArrayLike, Dict[str, Any]]:
+        """Compute the loss and its gradients with respect to the parameters.
+
+        Args:
+            X: input with shape (batch, time, features).
+            y: targets with batch along the first axis.
+            current_params: dictionary of parameters.
+            random_state: key for pseudo-random number generator.
+
+        Returns:
+            loss, grads: loss value and gradients with the same structure as current_params.
+        """
+        grad_func = value_and_grad(
+            lambda params: compute_loss(
+                X=X, y=y, current_params=params, random_state=random_state
+            )
+        )
+        loss, grads = grad_func(current_params)
+        return loss, grads
+
+    return init_params, forward, compute_loss, backward, extract_embedding
+```
+
+### Model Fitting
+
+```{python}
+#| eval: false
+(
+    tnet_init_params,
+    tnet_forward,
+    tnet_compute_loss,
+    tnet_backward,
+    tnet_extract_embedding,
+) = transformer_network(
+    transformer_layers=2,
+    model_units=32,
+    n_heads=4,
+    feedforward_units=64,
+    layers=(32,),
+    weights_init_method=random_gaussian,
+    bias_init_method=zeros,
+    gain_init_method=ones,
+    hidden_link_function=relu,
+    link_function=softmax,
+    loss_function=categorical_cross_entropy,
+    prngkey=random.fold_in(MASTER_KEY, 6),
+    reg_type="l2",
+    reg_strength=0.0001,
+)
+
+tnet_params, tnet_history = fit(
+    X=X_train_sequences,
+    y=y_train,
+    backward=tnet_backward,
+    compute_loss=tnet_compute_loss,
+    start_params=tnet_init_params(28, 10),
+    optimizer=momentum_gradient_descent(learning_rate=0.05),
+    epochs=20,
+    stopper=EarlyStopping(tol=5),
+    batch_size=256,
+)
+```
+
+### Model Evaluation
+
+```{python}
+#| eval: false
+tnet_predictions = np.asarray(
+    tnet_forward(X=X_test_sequences, current_params=tnet_params, random_state=None).argmax(1)
+)
+tnet_embedding = reduce_embedding(
+    tnet_extract_embedding(X=X_test_sequences, current_params=tnet_params, target_layer=1, random_state=None)
+)
+
+fig, axs = visualize_classifier_performance(
+    predictions=tnet_predictions,
+    y_test=np.asarray(y_test.argmax(1)),
+    embedding_test=tnet_embedding,
+    loss="Categorical Cross-Entropy",
+    history=tnet_history,
     embedding_title="Hidden Layer 1",
 )
 plt.show()
