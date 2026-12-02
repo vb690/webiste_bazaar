@@ -1,0 +1,704 @@
+---
+title: "Visualize Gradient Descent In UMAP Space"
+title-block-banner-color: "#5465ff"
+title-block-banner: "#E2FFFF"
+authors: Valerio Bonometti
+date: 2021-09-05
+categories:
+  - JAX
+  - Optax
+  - Deep Learning
+  - Optimization
+  - UMAP
+  - AI-assisted
+jupyter: python3
+toc: true
+toc-title: Table of Contents
+number-sections: true
+format:
+  html:
+    code-fold: true
+execute:
+  freeze: auto
+ai-assistance: assisted
+ai-assistance-note: "Migration from TensorFlow to JAX and optax, extended set of optimizers, projection of representations and predictions, bug fixes and text corrections by Claude"
+---
+
+This project aims to visualize how different gradient descent algorithms optimize the weights of a 3 layers Multilayer Perceptron (MLP) tasked to predict the classes of the Fashion MNIST dataset.
+
+# Motivation and Approach
+
+The motivation behind this project is to get an idea of how the various algorithms "move" in the multidimensional space defined by the weights of the MLP.
+Our approach covers the following steps
+
+1. Generate the MLP model.
+2. Train the model on batch.
+3. After each batch update extract the weights from the 3 layers.
+4. Once training is completed, for each layer the obtained weights are concatenated in a `N X Z` array, where `N` is the number of training steps and `Z` the dimensionality of the layer.
+5. The resulting arrays are included in a list and transformed by [AlignedUMAP](https://umap-learn.readthedocs.io/en/latest/aligned_umap_basic_usage.html) in as many `N X 2` arrays.
+6. The reductions produced by AlignedUMAP are then used for producing animated plots.
+
+Steps 1 to 4 are performed for each chosen algorithm and the weights are collated in a single array. This is done in order to better represent the space defined by the MLP's weights.
+
+```{python}
+#| code-summary: "Show supplementary code"
+%load_ext watermark
+
+import gzip
+import warnings
+from pathlib import Path
+from urllib.request import urlretrieve
+
+import numpy as np
+
+import jax
+import jax.numpy as jnp
+from jax import random
+
+import optax
+
+from sklearn.datasets import get_data_home
+from sklearn.preprocessing import StandardScaler
+
+from umap import AlignedUMAP
+
+from scipy.interpolate import griddata
+
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+from matplotlib import patheffects
+from matplotlib.animation import FuncAnimation, PillowWriter
+
+warnings.filterwarnings("ignore", message="n_jobs value .* overridden to 1")
+warnings.filterwarnings(
+    "ignore", message="overflow encountered in cast", category=RuntimeWarning, module="umap"
+)
+
+COLORMAP = mpl.colormaps["RdBu_r"]
+MARKERS = ["o", "s", "^", "v", "D", "P", "X", "*", "h"]
+RESULTS_PATH = Path("results", "gif_images")
+```
+
+```{python}
+#| code-summary: "Show supplementary code"
+FASHION_MNIST_URL = "https://github.com/zalandoresearch/fashion-mnist/raw/master/data/fashion"
+
+
+def load_fashion_mnist():
+    """Download, cache and read the Fashion-MNIST images, flattened to 784
+    pixels, and labels for the training and test splits.
+    """
+    data_home = Path(get_data_home(), "fashion_mnist")
+    data_home.mkdir(parents=True, exist_ok=True)
+
+    arrays = {}
+    for split, prefix in [("train", "train"), ("test", "t10k")]:
+
+        for kind, idx_dim, offset in [("images", 3, 16), ("labels", 1, 8)]:
+
+            file_name = f"{prefix}-{kind}-idx{idx_dim}-ubyte.gz"
+            file_path = Path(data_home, file_name)
+            if not file_path.exists():
+                urlretrieve(f"{FASHION_MNIST_URL}/{file_name}", file_path)
+
+            with gzip.open(file_path) as file:
+                arrays[split, kind] = np.frombuffer(
+                    file.read(), dtype=np.uint8, offset=offset
+                )
+
+    return [
+        (arrays[split, "images"].reshape(-1, 28 * 28), arrays[split, "labels"])
+        for split in ["train", "test"]
+    ]
+
+
+def build_mlp(input_units, output_units, layers=(50, 25, 15), dropout=0.1,
+              momentum=0.99, epsilon=1e-3):
+    """Build a Multilayer Perceptron where each hidden layer is a dense
+    transformation followed by a ReLU activation, batch normalization and
+    dropout.
+
+    Args:
+        input_units: number of input features.
+        output_units: number of output classes.
+        layers: number of hidden units for each layer.
+        dropout: dropout probability.
+        momentum: momentum of the batch normalization moving statistics.
+        epsilon: constant added to the variance in batch normalization.
+
+    Returns:
+        init_params: function returning the initial parameters and moving
+            statistics given a PRNG key.
+        forward: function returning the logits, the updated moving statistics
+            and the representation produced by each hidden layer given
+            parameters, moving statistics, inputs, a PRNG key and whether the
+            model is training.
+    """
+    units = (input_units,) + tuple(layers) + (output_units,)
+
+    def glorot_uniform(key, fan_in, fan_out):
+        limit = jnp.sqrt(6.0 / (fan_in + fan_out))
+        return random.uniform(key, (fan_in, fan_out), minval=-limit, maxval=limit)
+
+    def init_params(key):
+        keys = random.split(key, len(units) - 1)
+        params = {
+            "hidden": [
+                {
+                    "kernel": glorot_uniform(keys[i], units[i], units[i + 1]),
+                    "bias": jnp.zeros(units[i + 1]),
+                    "gamma": jnp.ones(units[i + 1]),
+                    "beta": jnp.zeros(units[i + 1]),
+                }
+                for i in range(len(layers))
+            ],
+            "output": {
+                "kernel": glorot_uniform(keys[-1], units[-2], units[-1]),
+                "bias": jnp.zeros(units[-1]),
+            },
+        }
+        state = [
+            {"mean": jnp.zeros(n_units), "var": jnp.ones(n_units)}
+            for n_units in layers
+        ]
+        return params, state
+
+    def forward(params, state, X, key, training):
+        new_state = []
+        hidden = []
+        keys = random.split(key, len(layers))
+        for layer, layer_state, layer_key in zip(params["hidden"], state, keys):
+
+            X = jax.nn.relu(X @ layer["kernel"] + layer["bias"])
+
+            if training:
+                mean, var = X.mean(0), X.var(0)
+                new_state.append(
+                    {
+                        "mean": momentum * layer_state["mean"] + (1 - momentum) * mean,
+                        "var": momentum * layer_state["var"] + (1 - momentum) * var,
+                    }
+                )
+            else:
+                mean, var = layer_state["mean"], layer_state["var"]
+                new_state.append(layer_state)
+
+            X = layer["gamma"] * (X - mean) / jnp.sqrt(var + epsilon) + layer["beta"]
+            hidden.append(X)
+
+            if training:
+                keep = random.bernoulli(layer_key, 1 - dropout, X.shape)
+                X = jnp.where(keep, X / (1 - dropout), 0.0)
+
+        logits = X @ params["output"]["kernel"] + params["output"]["bias"]
+        return logits, new_state, hidden
+
+    return init_params, forward
+
+
+def triangular2_schedule(initial_learning_rate, maximal_learning_rate, step_size):
+    """Create a cyclical learning rate going back and forth between an initial
+    and a maximal value every step_size steps, halving the amplitude of each
+    new cycle.
+    """
+    def schedule(count):
+        cycle = jnp.floor(1 + count / (2 * step_size))
+        x = jnp.abs(count / step_size - 2 * cycle + 1)
+        amplitude = (maximal_learning_rate - initial_learning_rate) / 2.0 ** (cycle - 1)
+        return initial_learning_rate + amplitude * jnp.maximum(0.0, 1 - x)
+
+    return schedule
+
+
+def gram_features(representation):
+    """Describe a representation, with one row per input, by the similarity
+    between the centered representations of every pair of inputs, normalized
+    to unit norm. The description does not change when the units are
+    permuted, rotated or rescaled all by the same amount, and the euclidean
+    distance between two descriptions decreases with their linear CKA.
+    """
+    centered = representation - representation.mean(0)
+    gram = centered @ centered.T
+    gram = gram / (jnp.linalg.norm(gram) + 1e-12)
+    rows, cols = jnp.triu_indices(gram.shape[0])
+    return gram[rows, cols] * jnp.where(rows == cols, 1.0, jnp.sqrt(2.0))
+
+
+def get_representations(init_params, forward, optimizer, X, y, X_probe, epochs,
+                        batch_size, key):
+    """Train a model batch by batch, describing before each update what each
+    hidden layer computes on a probe set and what the model predicts on it,
+    together with the training loss on the batch and the test loss.
+
+    Args:
+        init_params: function returning the initial parameters and moving
+            statistics given a PRNG key.
+        forward: function computing the logits and hidden representations of
+            the model.
+        optimizer: optax gradient transformation.
+        X: tuple with the training and test inputs.
+        y: tuple with the training and test targets.
+        X_probe: inputs on which representations and predictions are taken.
+        epochs: number of training epochs.
+        batch_size: size of the batch.
+        key: PRNG key used for initialization, shuffling and dropout.
+
+    Returns:
+        slices: list with one array of shape (steps, features) for each
+            hidden layer, holding its gram features, followed by one for the
+            output, holding the square root of the predicted probabilities.
+        train_losses: training loss of each step.
+        test_losses: test loss of each step.
+    """
+    X_tr, X_ts = X
+    y_tr, y_ts = y
+    n_batches = X_tr.shape[0] // batch_size
+
+    init_key, key = random.split(key)
+    params, state = init_params(init_key)
+    opt_state = optimizer.init(params)
+
+    def loss_function(params, state, X, y, key, training):
+        logits, new_state, _ = forward(params, state, X, key, training)
+        loss = optax.softmax_cross_entropy_with_integer_labels(logits, y).mean()
+        return loss, new_state
+
+    @jax.jit
+    def step(carry, batch):
+        params, state, opt_state = carry
+        X_batch, y_batch, step_key = batch
+
+        probe_logits, _, hidden = forward(params, state, X_probe, step_key, False)
+        features = [gram_features(representation) for representation in hidden]
+        features.append(jnp.sqrt(jax.nn.softmax(probe_logits)).ravel())
+        test_loss, _ = loss_function(params, state, X_ts, y_ts, step_key, False)
+
+        (train_loss, state), grads = jax.value_and_grad(loss_function, has_aux=True)(
+            params, state, X_batch, y_batch, step_key, True
+        )
+        updates, opt_state = optimizer.update(grads, opt_state, params)
+        params = optax.apply_updates(params, updates)
+
+        return (params, state, opt_state), (features, train_loss, test_loss)
+
+    slices, train_losses, test_losses = [], [], []
+    carry = (params, state, opt_state)
+    for epoch in range(epochs):
+
+        shuffle_key, dropout_key, key = random.split(key, 3)
+        idx = random.permutation(shuffle_key, X_tr.shape[0])[: n_batches * batch_size]
+        batches = (
+            X_tr[idx].reshape(n_batches, batch_size, -1),
+            y_tr[idx].reshape(n_batches, batch_size),
+            random.split(dropout_key, n_batches),
+        )
+        carry, (epoch_features, epoch_train, epoch_test) = jax.lax.scan(
+            step, carry, batches
+        )
+        slices.append(epoch_features)
+        train_losses.append(epoch_train)
+        test_losses.append(epoch_test)
+
+    slices = [
+        np.concatenate([np.asarray(epoch[index]) for epoch in slices])
+        for index in range(len(slices[0]))
+    ]
+    return slices, np.concatenate(train_losses), np.concatenate(test_losses)
+```
+
+```{python}
+#| code-summary: "Show supplementary code"
+def plot_losses(optimizer_names, train_losses, test_losses):
+    """Plot in a grid the training and test loss of each optimizer at each
+    training step.
+    """
+    n_cols = int(np.ceil(np.sqrt(len(optimizer_names))))
+    n_rows = int(np.ceil(len(optimizer_names) / n_cols))
+    fig, axs = plt.subplots(
+        n_rows, n_cols, figsize=(4 * n_cols, 3 * n_rows), sharex=True, sharey=True
+    )
+
+    for ax, name, train, test in zip(axs.flatten(), optimizer_names, train_losses, test_losses):
+
+        ax.plot(train, color=COLORMAP(0.85), linewidth=1, alpha=0.8, label="Train")
+        ax.plot(test, color=COLORMAP(0.15), linewidth=1.5, label="Test")
+        ax.set_title(name)
+        ax.spines[["top", "right"]].set_visible(False)
+
+    for ax in axs[-1]:
+
+        ax.set_xlabel("Training Step")
+
+    for ax in axs[:, 0]:
+
+        ax.set_ylabel("Cross-Entropy")
+
+    axs[0, 0].legend(frameon=False)
+    fig.tight_layout()
+    return fig
+
+
+def get_3d_limits(embedding, losses):
+    """Compute the colour normalization of the loss and the axes limits
+    shared by the 3D plots of an embedding.
+    """
+    all_losses = np.concatenate(losses)
+    norm = plt.Normalize(all_losses.min(), all_losses.max())
+    mins = np.append(embedding.min(0), all_losses.min())
+    maxs = np.append(embedding.max(0), all_losses.max())
+    return norm, mins, maxs
+
+
+def make_grid(optimizer_names, size=5, **subplot_kw):
+    """Create a square grid of axes with one axis per optimizer."""
+    n_cols = int(np.ceil(np.sqrt(len(optimizer_names))))
+    n_rows = int(np.ceil(len(optimizer_names) / n_cols))
+    fig, axs = plt.subplots(
+        n_rows,
+        n_cols,
+        figsize=(size * n_cols, size * n_rows),
+        subplot_kw=subplot_kw,
+        layout="constrained",
+    )
+    axs = np.atleast_1d(axs).flatten()
+    for ax in axs[len(optimizer_names) :]:
+
+        ax.remove()
+
+    return fig, axs[: len(optimizer_names)]
+
+
+def format_3d_axis(ax, mins, maxs):
+    """Set limits, ticks and labels of a 3D axis."""
+    ax.set_box_aspect(None, zoom=0.85)
+    for axis in [ax.xaxis, ax.yaxis, ax.zaxis]:
+
+        axis.set_major_locator(mpl.ticker.MaxNLocator(4))
+
+    ax.set_xlim(mins[0], maxs[0])
+    ax.set_ylim(mins[1], maxs[1])
+    ax.set_zlim(mins[2], maxs[2])
+    ax.set_xlabel("UMAP 1")
+    ax.set_ylabel("UMAP 2")
+    ax.set_zlabel("Test Loss")
+
+
+def draw_3d_descent(ax, emb, losses, norm, mins, maxs, **scatter_kwargs):
+    """Draw the path of an optimizer in UMAP space against the loss, coloured
+    by the loss, with its projections on the walls of the axis, returning the
+    drawn artists.
+    """
+    artists = []
+    for xs, ys, zdir, zs in [
+        (emb[:, 0], losses, "y", maxs[1]),
+        (emb[:, 1], losses, "x", mins[0]),
+        (emb[:, 0], emb[:, 1], "z", mins[2]),
+    ]:
+
+        artists += ax.plot(xs, ys, zs=zs, zdir=zdir, color="gray", linewidth=1.5, alpha=0.35)
+
+    artists += ax.plot(emb[:, 0], emb[:, 1], losses, color="black", linewidth=0.6, alpha=0.6)
+    artists.append(
+        ax.scatter(
+            emb[:, 0],
+            emb[:, 1],
+            losses,
+            c=losses,
+            cmap=COLORMAP,
+            norm=norm,
+            depthshade=False,
+            **scatter_kwargs,
+        )
+    )
+    return artists
+
+
+def add_colorbar(fig, axs, norm, label, shrink=0.5):
+    """Add a colour bar shared by a grid of axes."""
+    fig.colorbar(
+        mpl.cm.ScalarMappable(norm=norm, cmap=COLORMAP),
+        ax=axs,
+        shrink=shrink,
+        label=label,
+    )
+
+
+def save_3d_animation(embedding, optimizer_names, train_losses, test_losses,
+                      title, file_path, frame_step=12, fps=6, rotation=40,
+                      size=4, dpi=90, **scatter_kwargs):
+    """Save as GIF the progressive descent of each optimizer in UMAP space
+    against the test loss, slowly rotating the point of view.
+    """
+    n_steps = len(test_losses[0])
+    norm, mins, maxs = get_3d_limits(embedding, test_losses)
+    fig, axs = make_grid(optimizer_names, size=size, projection="3d")
+
+    for ax in axs:
+
+        format_3d_axis(ax, mins, maxs)
+
+    add_colorbar(fig, axs, norm, "Test Loss")
+    suptitle = fig.suptitle("")
+    frames = list(range(0, n_steps, frame_step)) + [n_steps - 1]
+    artists = [[] for _ in optimizer_names]
+
+    def update(step):
+        for index, (ax, name) in enumerate(zip(axs, optimizer_names)):
+
+            for artist in artists[index]:
+
+                artist.remove()
+
+            emb = embedding[index * n_steps : index * n_steps + step + 1]
+            artists[index] = draw_3d_descent(
+                ax, emb, test_losses[index][: step + 1], norm, mins, maxs, **scatter_kwargs
+            )
+            ax.view_init(elev=30, azim=-60 + rotation * step / n_steps)
+            ax.set_title(
+                f"{name}\nTrain Loss: {train_losses[index][step]:.3f} | "
+                f"Test Loss: {test_losses[index][step]:.3f}"
+            )
+
+        suptitle.set_text(f"{title} - Training Step {step + 1} / {n_steps}")
+        return []
+
+    animation = FuncAnimation(fig, update, frames=frames)
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    animation.save(file_path, writer=PillowWriter(fps=fps), dpi=dpi)
+    plt.close(fig)
+    return file_path
+
+
+def interpolate_loss_surface(embedding, losses, resolution=300):
+    """Interpolate the loss over a regular grid spanning a 2D embedding,
+    leaving undefined the points outside the convex hull.
+    """
+    xi = np.linspace(embedding[:, 0].min(), embedding[:, 0].max(), resolution)
+    yi = np.linspace(embedding[:, 1].min(), embedding[:, 1].max(), resolution)
+    zi = griddata(embedding, losses, (xi[None, :], yi[:, None]), method="linear")
+    return xi, yi, zi
+
+
+def save_2d_animation(embeddings, optimizer_names, losses, slice_names,
+                      file_path, frame_step=4, tail=20, fps=12, n_levels=50,
+                      n_cols=2, size=5, dpi=100):
+    """Save as GIF the simultaneous descent of all the optimizers over the
+    interpolated loss surface of each UMAP embedding.
+    """
+    n_steps = len(losses[0])
+    all_losses = np.concatenate(losses)
+    levels = np.linspace(all_losses.min(), all_losses.max(), n_levels)
+
+    n_rows = int(np.ceil(len(embeddings) / n_cols))
+    fig, axs = plt.subplots(
+        n_rows,
+        n_cols,
+        figsize=(size * n_cols + 1, size * n_rows + 1),
+        layout="constrained",
+    )
+    axs = axs.flatten()
+
+    artists = []
+    for ax, embedding, slice_name in zip(axs, embeddings, slice_names):
+
+        xi, yi, zi = interpolate_loss_surface(embedding, all_losses)
+        ax.contourf(xi, yi, zi, levels=levels, cmap=COLORMAP, extend="both")
+        pad_x, pad_y = 0.04 * np.ptp(xi), 0.04 * np.ptp(yi)
+        ax.set_xlim(xi[0] - pad_x, xi[-1] + pad_x)
+        ax.set_ylim(yi[0] - pad_y, yi[-1] + pad_y)
+        ax.set_title(slice_name, fontsize=14)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.spines[:].set_visible(False)
+
+        for index, name in enumerate(optimizer_names):
+
+            path = embedding[index * n_steps : (index + 1) * n_steps]
+            (line,) = ax.plot(
+                [],
+                [],
+                color="white",
+                linewidth=1.5,
+                path_effects=[
+                    patheffects.Stroke(linewidth=3, foreground="black"),
+                    patheffects.Normal(),
+                ],
+            )
+            (point,) = ax.plot(
+                [],
+                [],
+                marker=MARKERS[index % len(MARKERS)],
+                markersize=11,
+                markerfacecolor="white",
+                markeredgecolor="black",
+                markeredgewidth=1.2,
+                linestyle="none",
+                label=name,
+            )
+            artists.append((path, line, point))
+
+    add_colorbar(fig, axs, plt.Normalize(levels[0], levels[-1]), "Test Loss", 0.6)
+    fig.legend(
+        handles=[point for _, _, point in artists[: len(optimizer_names)]],
+        loc="outside lower center",
+        ncol=int(np.ceil(len(optimizer_names) / 2)),
+        frameon=False,
+        fontsize=12,
+    )
+    title = fig.suptitle("")
+
+    def update(step):
+        for path, line, point in artists:
+
+            line.set_data(path[max(0, step - tail) : step + 1].T)
+            point.set_data(path[step : step + 1].T)
+
+        title.set_text(f"Training Step {step + 1} / {n_steps}")
+        return []
+
+    frames = list(range(0, n_steps, frame_step)) + [n_steps - 1]
+    animation = FuncAnimation(fig, update, frames=frames)
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    animation.save(file_path, writer=PillowWriter(fps=fps), dpi=dpi)
+    plt.close(fig)
+    return file_path
+```
+
+# Define Variables
+
+```{python}
+(X_tr, y_tr), (X_ts, y_ts) = load_fashion_mnist()
+scaler = StandardScaler().fit(X_tr)
+X_tr = scaler.transform(X_tr).astype(np.float32)
+X_ts = scaler.transform(X_ts).astype(np.float32)
+X_probe = X_ts[:100]
+
+epochs = 2
+batch_size = 250
+steps_per_epoch = X_tr.shape[0] // batch_size
+
+target_optimizers = {
+    "SGD": optax.sgd(0.01),
+    "SGD (lr=1)": optax.sgd(1.0),
+    "SGD (lr=1e-6)": optax.sgd(1e-6),
+    "SGD Nesterov": optax.sgd(0.01, momentum=0.9, nesterov=True),
+    "Adagrad": optax.adagrad(0.01),
+    "RMSProp": optax.rmsprop(1e-3),
+    "Adam": optax.adam(1e-3),
+    "Adam CLR": optax.adam(
+        triangular2_schedule(
+            initial_learning_rate=3e-4,
+            maximal_learning_rate=3e-2,
+            step_size=steps_per_epoch // 2,
+        )
+    ),
+    "Lion": optax.lion(3e-4),
+}
+slice_names = ["Layer 1", "Layer 2", "Layer 3", "Output"]
+```
+
+# Model Training
+
+```{python}
+init_params, forward = build_mlp(
+    input_units=X_tr.shape[1], output_units=len(np.unique(y_tr))
+)
+
+total_slices = []
+total_train_losses = []
+total_test_losses = []
+
+for opt_name, optimizer in target_optimizers.items():
+
+    slices, train_losses, test_losses = get_representations(
+        init_params=init_params,
+        forward=forward,
+        optimizer=optimizer,
+        X=(X_tr, X_ts),
+        y=(y_tr, y_ts),
+        X_probe=X_probe,
+        epochs=epochs,
+        batch_size=batch_size,
+        key=random.PRNGKey(0),
+    )
+
+    total_slices.append(slices)
+    total_train_losses.append(train_losses)
+    total_test_losses.append(test_losses)
+```
+
+```{python}
+fig = plot_losses(list(target_optimizers), total_train_losses, total_test_losses)
+plt.show()
+```
+
+# Extract Embeddings
+
+```{python}
+to_embed = [
+    np.vstack([slices[index] for slices in total_slices])
+    for index in range(len(slice_names))
+]
+
+rela = [
+    {key: key for key in range(to_embed[0].shape[0])}
+    for i in range(len(to_embed) - 1)
+]
+mapper = AlignedUMAP(
+    n_components=2,
+    metric="euclidean",
+    n_neighbors=200,
+    min_dist=0.5,
+    alignment_regularisation=1e-3,
+    random_state=0,
+    compatibility_layout=True,
+).fit(to_embed, relations=rela)
+```
+
+# Results
+
+::: {.panel-tabset}
+
+```{python}
+#| output: asis
+for embedding, slice_name in zip(mapper.embeddings_, slice_names):
+
+    print(f"## {slice_name}\n")
+    file_name = f"gradient_descent_3d_{slice_name.lower().replace(' ', '_')}.gif"
+    save_3d_animation(
+        embedding,
+        list(target_optimizers),
+        total_train_losses,
+        total_test_losses,
+        title=slice_name,
+        file_path=Path(RESULTS_PATH, file_name),
+        s=10,
+    )
+    print(f"\n![Descent of each optimizer, {slice_name}](results/gif_images/{file_name}){{width=100%}}\n")
+```
+
+:::
+
+```{python}
+gif_path = save_2d_animation(
+    embeddings=mapper.embeddings_,
+    optimizer_names=list(target_optimizers),
+    losses=total_test_losses,
+    slice_names=slice_names,
+    file_path=Path(RESULTS_PATH, "gradient_descent_2d.gif"),
+)
+```
+
+![Simultaneous descent of all the optimizers](results/gif_images/gradient_descent_2d.gif){width=100%}
+
+# Hardware and Requirements
+
+Here you can find the hardware and python requirements used for building this post.
+
+```{python}
+%watermark
+```
+
+```{python}
+%watermark --iversions
+```

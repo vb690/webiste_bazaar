@@ -1,0 +1,446 @@
+---
+title: "Estimating 2020 COVID-19 Deaths Excess Using Simple Exponential Smoothing"
+title-block-banner-color: "#5465ff"
+title-block-banner: "#E2FFFF"
+authors: Valerio Bonometti
+date: 2022-04-10
+categories:
+  - JAX
+  - Numpyro
+  - Bayesian Statistics
+  - Forecasting
+  - Exponential Smoothing
+  - AI-assisted
+jupyter: python3
+toc: true
+toc-title: Table of Contents
+number-sections: true
+format:
+  html:
+    code-fold: true
+execute:
+  freeze: auto
+ai-assistance: assisted
+ai-assistance-note: "Migration from PyMC3 to NumPyro, model and bug fixes and text corrections by Claude"
+---
+
+# Motivation
+
+The best way for having a rough idea of the impact of COVID-19 pandemic is to look at the excess of deaths that it caused. This is a non-trivial task as it requires to estimate a counterfactual: how many deaths would we observe if the COVID-19 pandemic never occurred (see [this publication](https://projecteuclid.org/journals/annals-of-applied-statistics/volume-9/issue-1/Inferring-causal-impact-using-Bayesian-structural-time-series-models/10.1214/14-AOAS788.pdf) for a more sophisticated approach to the problem).
+
+Here we take a simplistic approach to the problem: we fit a time series model (i.e. [simple exponential smoothing](https://otexts.com/fpp3/ses.html)) to yearly deaths data in England and Wales from 1990 to 2019. We then perform prediction for the year 2020 and compute the differential with the observed data for the same year.
+
+Given the over-simplistic assumptions of this approach, we develop our model within a Bayesian framework. The hope is that through uncertainty quantification we are able to absorb some of the effect caused by a sub-optimal modelling approach.
+
+The notebook implements simple exponential smoothing modelling yearly England and Wales deaths as a weighted average of the past five years. After performing prediction for the year 2020, it then computes and visualizes the distribution of differences between the predicted and the observed number of deaths.
+
+The data comes from the [UK Office for National Statistics](https://www.ons.gov.uk/aboutus/transparencyandgovernance/freedomofinformationfoi/deathsintheukfrom1990to2020).
+
+```{python}
+#| code-summary: "Show supplementary code"
+%load_ext watermark
+
+from pathlib import Path
+
+import numpy as np
+
+import pandas as pd
+
+import numpyro
+
+numpyro.set_host_device_count(4)
+
+import numpyro.distributions as dist
+from numpyro.infer import MCMC, NUTS, Predictive
+
+import jax.numpy as jnp
+from jax import random
+
+import arviz as az
+
+import matplotlib as mpl
+from matplotlib import gridspec
+import matplotlib.pyplot as plt
+
+COLORMAP = mpl.colormaps["RdBu_r"]
+DARK_BLUE = mpl.colors.to_hex(COLORMAP(0.05))
+LIGHT_BLUE = mpl.colors.to_hex(COLORMAP(0.3))
+RED = mpl.colors.to_hex(COLORMAP(0.9))
+
+DATA_PATH = Path("local_data")
+```
+
+```{python}
+#| code-summary: "Show supplementary code"
+def create_windowed_data(data, window=5, look_ahead=1):
+    """Create input and target data from a series given
+    a window and look_ahead.
+    """
+    X = []
+    y = []
+    for t in range(len(data) - look_ahead):
+
+        start = max(0, t - (window - 1))
+        end = t + look_ahead
+
+        windowed = data[start:end]
+        if len(windowed) < window:
+
+            mask = [np.nan for missing in range(window - len(windowed))]
+            windowed = np.concatenate((mask, windowed))
+
+        X.append(windowed)
+        y.append(data[end])
+
+    return np.array(X), np.array(y)
+
+
+def build_expo_smooth_model(X, beta_kwargs):
+    """Create an exponential smoothing model with normalised weights over the
+    window spanned by the columns of X. The values preceding the series, missing
+    from X, are imputed from a standard normal once per time step, so the same
+    time step shares its imputed value across windows.
+    """
+    missing_rows, missing_cols = np.nonzero(np.isnan(X))
+    missing_steps, missing_step_idx = np.unique(
+        missing_rows + missing_cols, return_inverse=True
+    )
+    lags = jnp.arange(X.shape[1])
+
+    def model(y=None):
+        alpha = numpyro.sample("alpha", dist.Beta(**beta_kwargs))
+
+        X_missing = numpyro.sample(
+            "X_missing", dist.Normal(0, 1).expand([len(missing_steps)])
+        )
+        X_imputed = (
+            jnp.asarray(np.nan_to_num(X))
+            .at[missing_rows, missing_cols]
+            .set(X_missing[missing_step_idx])
+        )
+
+        weights = alpha * (1 - alpha) ** lags
+        weights = weights / weights.sum()
+        mu = numpyro.deterministic("mu", X_imputed[:, ::-1] @ weights)
+        sigma = numpyro.sample("sigma", dist.HalfNormal(1))
+
+        numpyro.sample("observed_deaths", dist.Normal(mu, sigma), obs=y)
+
+    return model
+
+
+def plot_yearly_series(ax, df, column, target_years, onset_year, title, ylabel):
+    """Plot a yearly series as open circles together with its pre-onset
+    median, a grid of target years and the onset year.
+    """
+    ax.scatter(
+        df["year"].values,
+        df[column].values,
+        s=60,
+        facecolors="none",
+        edgecolors=DARK_BLUE,
+        zorder=3,
+    )
+    ax.axhline(
+        df[df["year"] < onset_year][column].quantile(0.5),
+        linestyle=":",
+        color="k",
+        label=f"Pre {onset_year} Median",
+    )
+
+    for year in target_years:
+
+        ax.axvline(
+            year,
+            color="lightgray",
+            linestyle="--",
+            linewidth=1,
+            zorder=-1,
+        )
+
+    ax.set_xticks(target_years)
+    ax.tick_params(
+        axis="x",
+        direction="in",
+        length=10.0,
+        zorder=3,
+        top=True,
+    )
+    ax.axvline(
+        onset_year,
+        color=RED,
+        linestyle="--",
+        alpha=0.5,
+        label="COVID-19 Pandemic Onset",
+    )
+
+    ax.set_title(title)
+    ax.set_xlabel("Year")
+    ax.set_ylabel(ylabel)
+
+
+def plot_excess_distribution(ax, excess, reference, title, xlabel, tick_format):
+    """Plot the distribution of excess values with its 2.5, 50 and 97.5
+    percentiles and a reference value.
+    """
+    ax.hist(
+        excess,
+        bins=30,
+        color=LIGHT_BLUE,
+        edgecolor=DARK_BLUE,
+        alpha=0.6,
+        density=True,
+    )
+
+    percentiles = np.percentile(excess, [2.5, 50, 97.5])
+    for percentile in percentiles[[0, -1]]:
+
+        ax.axvline(
+            percentile,
+            color="lightgray",
+            linestyle="--",
+            linewidth=1,
+            zorder=-1,
+        )
+
+    ax.axvline(
+        percentiles[1],
+        color="k",
+        linestyle=":",
+        label="Median",
+    )
+    ax.axvline(
+        reference,
+        color=RED,
+        linestyle="--",
+        label="COVID-19 Deaths",
+    )
+
+    ax.set_xticks(percentiles, labels=[tick_format.format(p) for p in percentiles])
+    ax.tick_params(
+        axis="x",
+        direction="in",
+        length=10.0,
+        zorder=3,
+        top=True,
+    )
+
+    ax.set_title(title)
+    ax.set_ylabel("P")
+    ax.set_xlabel(xlabel)
+    ax.legend(loc="upper left")
+```
+
+# Set Global Variables
+
+```{python}
+target_years = [1990, 1995, 2000, 2005, 2010, 2015, 2020]
+covid_deaths_2020 = 76453
+```
+
+# Reads Data
+
+```{python}
+df = pd.read_csv(Path(DATA_PATH, "deaths_uk.csv"))
+df = df.rename(
+    {
+        "Number \nof deaths": "n_deaths",
+        "Population \n(Thousands)": "population",
+        "Year": "year",
+    },
+    axis=1,
+)
+df = df[["year", "n_deaths", "population"]]
+df = df.sort_values("year")
+for column in ["n_deaths", "population"]:
+    df[column] = df[column].str.replace(",", "", regex=False).astype(int)
+df["population"] = df["population"] * 1_000
+df["death_rate"] = df["n_deaths"] / df["population"] * 100_000
+df
+```
+
+# Exploratory Visualization
+
+```{python}
+fig, axs = plt.subplots(2, 1, figsize=(15, 10))
+
+for ax, column, title, ylabel in zip(
+    axs,
+    ["n_deaths", "death_rate"],
+    ["Yearly England and Wales Deaths", "Yearly England and Wales Death Rate"],
+    ["N° Deaths", "Deaths per 100,000"],
+):
+    plot_yearly_series(
+        ax,
+        df,
+        column,
+        target_years=target_years,
+        onset_year=2020,
+        title=f"{title} \n 1990 - 2020",
+        ylabel=ylabel,
+    )
+    ax.plot(
+        df[df["year"] != 2020]["year"].values,
+        df[df["year"] != 2020][column].rolling(window=5, min_periods=1).quantile(0.5),
+        linewidth=1,
+        label="5 Years Rolling Median",
+        linestyle="--",
+        c=LIGHT_BLUE,
+    )
+    ax.legend()
+
+plt.tight_layout()
+plt.show()
+```
+
+# Defining data for modelling
+
+```{python}
+mean_data = df[df["year"] != 2020]["death_rate"].mean()
+sigma_data = df[df["year"] != 2020]["death_rate"].std()
+
+X_tr, y_tr = create_windowed_data(
+    data=(df[df["year"] != 2020]["death_rate"].values - mean_data) / sigma_data
+)
+```
+
+# Instantiating and sampling from the model
+
+```{python}
+model = build_expo_smooth_model(
+    X=X_tr,
+    beta_kwargs={
+        "concentration1": 1.0,
+        "concentration0": 1.0,
+    },
+)
+
+mcmc = MCMC(
+    NUTS(model),
+    num_warmup=4000,
+    num_samples=3000,
+    num_chains=4,
+    progress_bar=False,
+)
+mcmc.run(random.PRNGKey(0), y=y_tr)
+trace = mcmc.get_samples()
+
+az.plot_trace(
+    az.from_numpyro(mcmc),
+    var_names=["alpha", "sigma"],
+    compact_prop={"color": [DARK_BLUE]},
+)
+plt.tight_layout()
+plt.show()
+```
+
+# In and out of sample forecast
+
+```{python}
+X_ts, y_ts = create_windowed_data(
+    data=(df["death_rate"].values - mean_data) / sigma_data
+)
+
+forecast_model = build_expo_smooth_model(
+    X_ts,
+    beta_kwargs={
+        "concentration1": 1.0,
+        "concentration0": 1.0,
+    },
+)
+
+ppc_ts = Predictive(forecast_model, posterior_samples=trace)(random.PRNGKey(2))
+
+estimated_deaths = np.asarray(ppc_ts["observed_deaths"])
+```
+
+# Forecast visualization
+
+```{python}
+fig = plt.figure(figsize=(15, 10))
+grid = gridspec.GridSpec(2, 3, figure=fig)
+
+estimated_rates = (estimated_deaths * sigma_data) + mean_data
+rescaled_deaths = estimated_rates / 100_000 * df["population"].values[1:]
+population_2020 = df["population"].values[-1]
+
+panels = [
+    {
+        "column": "n_deaths",
+        "estimates": rescaled_deaths,
+        "reference": covid_deaths_2020,
+        "title": "Estimated Yearly England and Wales Deaths",
+        "ylabel": "N° Deaths",
+        "dist_title": "Estimated Excess Deaths",
+        "xlabel": "N° Excess Deaths",
+        "tick_format": "{:,.0f}",
+    },
+    {
+        "column": "death_rate",
+        "estimates": estimated_rates,
+        "reference": covid_deaths_2020 / population_2020 * 100_000,
+        "title": "Estimated Yearly England and Wales Death Rate",
+        "ylabel": "Deaths per 100,000",
+        "dist_title": "Estimated Excess Death Rate",
+        "xlabel": "Excess Deaths per 100,000",
+        "tick_format": "{:,.1f}",
+    },
+]
+
+for row, panel in enumerate(panels):
+
+    ax_ts = fig.add_subplot(grid[row, :-1])
+    ax_dist = fig.add_subplot(grid[row, -1])
+
+    plot_yearly_series(
+        ax_ts,
+        df,
+        panel["column"],
+        target_years=target_years,
+        onset_year=2020,
+        title=f"{panel['title']} \n 1990 - 2020",
+        ylabel=panel["ylabel"],
+    )
+    ax_ts.plot(
+        df["year"].values[1:],
+        panel["estimates"].mean(0),
+        linewidth=1,
+        c=LIGHT_BLUE,
+        linestyle="--",
+        label="Exponential Smoothing",
+    )
+    ax_ts.fill_between(
+        df["year"].values[1:],
+        np.percentile(panel["estimates"], 2.5, axis=0),
+        np.percentile(panel["estimates"], 97.5, axis=0),
+        linewidth=1,
+        alpha=0.2,
+        color=LIGHT_BLUE,
+        zorder=-10,
+    )
+    ax_ts.legend(loc="lower center")
+
+    plot_excess_distribution(
+        ax_dist,
+        df[panel["column"]].values[-1] - panel["estimates"][:, -1],
+        reference=panel["reference"],
+        title=f"{panel['dist_title']} \n 2020",
+        xlabel=panel["xlabel"],
+        tick_format=panel["tick_format"],
+    )
+
+plt.tight_layout()
+plt.show()
+```
+
+# Hardware and Requirements
+
+Here you can find the hardware and python requirements used for building this post.
+
+```{python}
+%watermark
+```
+
+```{python}
+%watermark --iversions
+```
