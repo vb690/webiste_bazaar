@@ -1,0 +1,442 @@
+---
+title: "Multi-level Regression and Post-stratification"
+title-block-banner-color: "#5465ff"
+title-block-banner: "#E2FFFF"
+authors: Valerio Bonometti
+date: 2021-09-28
+categories:
+  - JAX
+  - Numpyro
+  - Bayesian Statistics
+  - Multilevel Models
+  - MRP
+  - AI-assisted
+jupyter: python3
+toc: true
+toc-title: Table of Contents
+number-sections: true
+format:
+  html:
+    code-fold: true
+execute:
+  freeze: auto
+ai-assistance: assisted
+ai-assistance-note: "Migration from PyMC3 to NumPyro and bug fixes by Claude"
+---
+
+# Motivation
+
+This repository is my attempt to apply MrP for estimating support for next-to-be president H. W. Bush using polls data from 1988.
+
+```{python}
+#| code-summary: "Show supplementary code"
+%load_ext watermark
+
+from pathlib import Path
+
+import numpy as np
+
+import pandas as pd
+import pyreadstat
+
+import numpyro
+
+numpyro.set_host_device_count(2)
+
+import numpyro.distributions as dist
+from numpyro.infer import MCMC, NUTS, Predictive
+
+import jax
+from jax import random
+
+import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+from matplotlib.ticker import PercentFormatter
+
+from scipy.stats import beta
+
+DATA_PATH = Path("local_data")
+
+STATE_ABBREVIATIONS = [
+    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "DC", "FL", "GA",
+    "HI", "ID", "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD", "MA",
+    "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY",
+    "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC", "SD", "TN", "TX",
+    "UT", "VT", "VA", "WA", "WV", "WI", "WY",
+]
+```
+
+```{python}
+#| code-summary: "Show supplementary code"
+def hierarchical_normal(name, shape):
+    """Create a zero-mean hierarchical normal effect with a non-centred
+    parametrisation.
+    """
+    tilde = numpyro.sample(f"tilde_{name}", dist.Normal(0.0, 1.0).expand([shape]))
+    tau = numpyro.sample(f"tau_{name}", dist.HalfCauchy(2.5))
+
+    return numpyro.deterministic(name, tilde * tau)
+
+
+def build_hier_model(levels):
+    """Create a multilevel binomial regression with a global intercept and a
+    hierarchical effect for each grouping variable in levels, mapping the name
+    of a grouping variable to its number of levels.
+    """
+    def model(indices, n, support=None):
+        mu = numpyro.sample("mu", dist.Normal(0.0, 10.0))
+
+        logits = mu
+        for column, n_levels in levels.items():
+            alpha = hierarchical_normal(f"alpha_{column}", n_levels)
+            logits = logits + alpha[indices[column]]
+
+        eta = numpyro.deterministic("eta", jax.nn.sigmoid(logits))
+
+        numpyro.sample(
+            "observed_support",
+            dist.Binomial(total_count=n, probs=eta),
+            obs=support,
+        )
+
+    return model
+
+
+def get_indices(df, columns):
+    """Turn the 1-based codes of the grouping variables in df into 0-based
+    indices.
+    """
+    return {column: df[column].values - 1 for column in columns}
+
+
+def get_plotting_data(ps_df, ds_df, pp_columns):
+    """Aggregate the post-stratified posterior predictive samples and the
+    disaggregated polls at the state level.
+    """
+    state_ps_df = ps_df.groupby("state")[["N"] + pp_columns].sum()
+    state_ps_df = pd.concat(
+        [state_ps_df[["N"]], state_ps_df[pp_columns].div(state_ps_df["N"], axis=0)],
+        axis=1,
+    ).reset_index()
+
+    state_ps_df["mean"] = state_ps_df[pp_columns].mean(1)
+
+    state_ps_df["std"] = state_ps_df[pp_columns].std(1)
+
+    state_ds_df = ds_df.groupby("state")[["sum", "size"]].sum().reset_index()
+    state_ds_df["support"] = state_ds_df["sum"] / state_ds_df["size"]
+
+    state_ds_df = state_ds_df[["state", "support", "sum", "size"]]
+
+    missing_states = sorted(
+        set(state_ps_df["state"].unique()) - set(state_ds_df["state"].unique())
+    )
+    missing_ds_df = pd.DataFrame(
+        {"state": missing_states, "support": np.nan, "sum": 0, "size": 0}
+    )
+    state_ds_df = pd.concat([state_ds_df, missing_ds_df], ignore_index=True)
+
+    state_ds_df = state_ds_df.sort_values("state")
+    state_ps_df = state_ps_df.sort_values("state")
+
+    return state_ps_df, state_ds_df
+
+
+def plot_intervals(ax, rows, centre, intervals, colors):
+    """Plot for each row a centre value as a dot with its 50% interval as a
+    thick line and its 95% interval as a thin line, where intervals holds the
+    2.5, 25, 75 and 97.5 percentiles.
+    """
+    ax.hlines(rows, intervals[0], intervals[3], color=colors, linewidth=1, zorder=2)
+    ax.hlines(rows, intervals[1], intervals[2], color=colors, linewidth=4, zorder=2)
+    ax.scatter(
+        centre, rows, s=30, color=colors, edgecolors="k", linewidths=0.5, zorder=4
+    )
+
+
+def plot_post_strat(ps_df, ds_df, pp_columns, state_names):
+    """Plot by state, sorted by post-stratified support, the disaggregated
+    poll share with its Jeffreys intervals, the post-stratified estimate with
+    its 50% and 95% intervals against the disaggregated poll share sized by
+    number of respondents, and the shift from the former to the latter.
+    """
+    order = np.argsort(ps_df["mean"].values)
+    rows = np.arange(len(order))
+
+    samples = ps_df[pp_columns].values[order]
+    support = ds_df["support"].values[order]
+    successes = ds_df["sum"].values[order]
+    respondents = ds_df["size"].values[order]
+    labels = np.asarray(state_names)[ps_df["state"].values[order] - 1]
+    missing = respondents == 0
+
+    quantiles = np.array([0.025, 0.25, 0.75, 0.975])
+    raw_intervals = beta.ppf(
+        quantiles[:, None], successes + 0.5, respondents - successes + 0.5
+    )
+    raw_intervals[:, missing] = np.nan
+
+    mrp = samples.mean(1)
+    mrp_intervals = np.percentile(samples, quantiles * 100, axis=1)
+    shift = samples - support[:, None]
+    shift_intervals = np.percentile(shift, quantiles * 100, axis=1)
+
+    cmap = plt.get_cmap("RdBu_r")
+    raw_colors = np.where((support >= 0.5)[:, None], cmap(0.85), cmap(0.15))
+    mrp_colors = np.where((mrp >= 0.5)[:, None], cmap(0.85), cmap(0.15))
+
+    fig, (ax_raw, ax_support, ax_shift) = plt.subplots(
+        1,
+        3,
+        figsize=(16, 13),
+        sharey=True,
+        gridspec_kw={"width_ratios": [1, 1, 0.8]},
+    )
+
+    plot_intervals(ax_raw, rows, support, raw_intervals, raw_colors)
+
+    ax_support.hlines(rows, support, mrp, color="lightgray", linewidth=1, zorder=1)
+    ax_support.scatter(
+        support,
+        rows,
+        s=1.5 * respondents + 10,
+        facecolors="none",
+        edgecolors="dimgray",
+        zorder=3,
+    )
+    plot_intervals(ax_support, rows, mrp, mrp_intervals, mrp_colors)
+
+    plot_intervals(ax_shift, rows, shift.mean(1), shift_intervals, "gray")
+
+    for row in np.flatnonzero(missing):
+
+        for ax, x in [(ax_raw, 0.5), (ax_shift, 0.0)]:
+
+            ax.text(x, row, "no polls", ha="center", va="center", fontsize=8, color="gray")
+
+    shift_limit = np.nanmax(np.abs(shift_intervals[[0, 3]])) * 1.1
+
+    for ax in [ax_raw, ax_support]:
+
+        ax.axvline(0.5, linestyle=":", color="gray", linewidth=1)
+        ax.set_xlim(-0.03, 1.03)
+        ax.set_xlabel("Support for H. W. Bush")
+
+    ax_shift.axvline(0.0, linestyle=":", color="gray", linewidth=1)
+    ax_shift.set_xlim(-shift_limit, shift_limit)
+
+    for ax in [ax_raw, ax_support, ax_shift]:
+
+        ax.xaxis.set_major_formatter(PercentFormatter(1.0))
+        ax.grid(axis="x", color="0.92")
+        ax.set_axisbelow(True)
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.tick_params(axis="y", length=0)
+
+    ax_raw.set_yticks(rows, labels=labels)
+    ax_raw.set_ylim(-1, len(rows))
+
+    ax_raw.set_title("Raw Polls")
+    ax_support.set_title("Raw Polls vs MRP")
+    ax_shift.set_title("Change in Estimate")
+    ax_shift.set_xlabel("MRP - Raw Polls")
+
+    fig.legend(
+        handles=[
+            Line2D(
+                [],
+                [],
+                marker="o",
+                linestyle="none",
+                markerfacecolor="none",
+                markeredgecolor="dimgray",
+                markersize=8,
+                label="Raw polls (size by respondents)",
+            ),
+            Line2D(
+                [],
+                [],
+                marker="o",
+                linestyle="none",
+                markerfacecolor=cmap(0.85),
+                markeredgecolor="k",
+                label="Estimate (Bush ahead)",
+            ),
+            Line2D(
+                [],
+                [],
+                marker="o",
+                linestyle="none",
+                markerfacecolor=cmap(0.15),
+                markeredgecolor="k",
+                label="Estimate (Bush behind)",
+            ),
+            Line2D([], [], color="gray", linewidth=4, label="50% interval"),
+            Line2D([], [], color="gray", linewidth=1, label="95% interval"),
+        ],
+        loc="lower center",
+        ncol=5,
+        frameon=False,
+    )
+
+    fig.suptitle("H. W. Bush Support Before 1988 Elections")
+    fig.tight_layout(rect=(0, 0.03, 1, 1))
+    return fig
+```
+
+```{python}
+polls_df, polls_meta = pyreadstat.read_dta(Path(DATA_PATH, "polls.dta"))
+polls_df = polls_df[polls_df["year"] == 7]
+polls_df = polls_df.dropna(subset=["bush"])
+census_df, census_meta = pyreadstat.read_dta(Path(DATA_PATH, "census88.dta"))
+```
+
+```{python}
+census_df
+```
+
+```{python}
+polls_df
+```
+
+```{python}
+agg_polls = (
+    polls_df.groupby(["state", "edu", "age", "female", "black"])["bush"]
+    .agg(["sum", "size"])
+    .reset_index()
+)
+
+for interaction in [
+    ("edu", "age"),
+    ("edu", "female"),
+    ("edu", "black"),
+    ("female", "black"),
+]:
+
+    combined = f"{interaction[0]}_{interaction[1]}"
+
+    for data in [agg_polls, census_df]:
+
+        data[combined] = (
+            data[interaction[0]].astype(str) + "_" + data[interaction[1]].astype(str)
+        )
+
+    mapper = {cat: code + 1 for code, cat in enumerate(census_df[combined].unique())}
+
+    for data in [agg_polls, census_df]:
+
+        data[combined] = data[combined].map(mapper)
+```
+
+```{python}
+agg_polls.info()
+```
+
+```{python}
+agg_polls = agg_polls.astype(int)
+census_df = census_df.astype(int)
+```
+
+```{python}
+agg_polls.info()
+```
+
+```{python}
+census_df.info()
+```
+
+```{python}
+levels = {
+    column: census_df[column].max()
+    for column in [
+        "state",
+        "edu",
+        "age",
+        "female_black",
+        "edu_age",
+        "edu_female",
+        "edu_black",
+    ]
+}
+```
+
+```{python}
+hier_model = build_hier_model(levels)
+
+mcmc = MCMC(
+    NUTS(hier_model),
+    num_warmup=3000,
+    num_samples=1000,
+    num_chains=2,
+    progress_bar=False,
+)
+mcmc.run(
+    random.PRNGKey(0),
+    indices=get_indices(agg_polls, levels),
+    n=agg_polls["size"].values,
+    support=agg_polls["sum"].values,
+)
+hier_trace = mcmc.get_samples()
+```
+
+# Post Stratification
+
+```{python}
+pp_trace = Predictive(hier_model, posterior_samples=hier_trace)(
+    random.PRNGKey(1),
+    indices=get_indices(census_df, levels),
+    n=census_df["N"].values,
+)
+```
+
+```{python}
+pp_columns = [
+    f"support_sample_{sample}"
+    for sample in range(pp_trace["observed_support"].shape[0])
+]
+pp_df = pd.DataFrame(np.asarray(pp_trace["observed_support"]).T, columns=pp_columns)
+pp_df
+```
+
+```{python}
+post_stratified = pd.concat([census_df, pp_df], axis=1)
+post_stratified
+```
+
+```{python}
+state_ps_df, state_ds_df = get_plotting_data(
+    ps_df=post_stratified,
+    ds_df=agg_polls,
+    pp_columns=pp_columns,
+)
+
+fig = plot_post_strat(
+    ps_df=state_ps_df,
+    ds_df=state_ds_df,
+    pp_columns=pp_columns,
+    state_names=STATE_ABBREVIATIONS,
+)
+plt.show()
+```
+
+# References
+
+There is not much innovation in this project as it was mostly aimed to help me learning how to apply MrP to survey data.
+
+**Data**
+The data comes from the [website](http://www.stat.columbia.edu/~gelman/arm/) associated with Andrew Gelman and Jennifer Hill's book "Data Analysis Using Regression and Multilevel/Hierarchical Models"
+
+**Model**
+The model is an adaptation of the extremely helpful [tutorial](https://austinrochford.com/posts/2017-07-09-mrpymc3.html) by Austin Rochford on using MrP for estimating gay marriage support in the US.
+
+# Hardware and Requirements
+
+Here you can find the hardware and python requirements used for building this post.
+
+```{python}
+%watermark
+```
+
+```{python}
+%watermark --iversions
+```
