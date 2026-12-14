@@ -1,0 +1,1409 @@
+---
+title: "Saliency Aware Temporal Difference Learning"
+title-block-banner-color: "#5465ff"
+title-block-banner: "#E2FFFF"
+authors: Valerio Bonometti
+date: 2021-12-05
+categories:
+  - Reinforcement Learning
+  - Temporal Difference Learning
+  - Incentive Salience
+  - Simulation
+  - AI-assisted
+jupyter: python3
+toc: true
+toc-title: Table of Contents
+number-sections: true
+format:
+  html:
+    code-fold: true
+execute:
+  freeze: auto
+ai-assistance: assisted
+ai-assistance-note: "Migration of the repository code into a blog post, fixed-reward control agent, separate value maps for salient rewards, sigmoid sensitization, choice metrics, bug fixes, type hints, animations replacing the videos and restyled figures by Claude"
+---
+
+# Motivation
+
+The idea behind this project is to evaluate changes in the behaviour of an agent when mechanisms similar to incentive saliency are introduced inside a simple Temporal Difference Learning algorithm.
+
+Agents equipped with incentive salience mechanisms will be prone to show a bias towards saliency-prone rewards (i.e., violet boxes) while they will treat other rewards (i.e., golden boxes) normally.
+
+```{python}
+#| code-summary: "Show supplementary code"
+%load_ext watermark
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+from matplotlib import colors
+from matplotlib.animation import FuncAnimation, PillowWriter
+from matplotlib.patches import Patch
+from PIL import Image
+from joblib import Parallel, delayed
+from scipy import stats
+
+State = tuple[int, int]
+MapKey = str | State
+Frame = dict[str, np.ndarray]
+
+BASE_MAP = "base"
+
+COLORMAP = mpl.colormaps["RdBu_r"]
+RESULTS_PATH = Path("results", "gif_images")
+
+TILE_NAMES = ["Floor", "Hazard", "Reward", "Salient Reward", "Goal", "Salient Goal"]
+TILE_COLORS = colors.ListedColormap(
+    ["#f4f4f4", COLORMAP(0.88), "#d9a521", "#9b4dca", "#3c9b5f", "#6a1b9a"]
+)
+GIF_PALETTE = np.vstack(
+    [
+        colors.to_rgba_array(TILE_COLORS.colors),
+        np.column_stack([np.repeat(np.linspace(0, 1, 64)[:, None], 3, axis=1), np.ones(64)]),
+        COLORMAP(np.linspace(0, 1, 186)),
+    ]
+)
+
+plt.rcParams.update(
+    {
+        "font.size": 9,
+        "axes.titlesize": 10,
+        "axes.labelsize": 9,
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "axes.grid": True,
+        "grid.color": "#e6e6e6",
+        "grid.linewidth": 0.6,
+        "legend.frameon": False,
+        "figure.dpi": 110,
+    }
+)
+```
+
+# Grid Worlds
+
+```{python}
+GRID_WORLDS: dict[str, list[str]] = {
+    "grid": [
+        "####s####",
+        "#       #",
+        "# R   r #",
+        "#       #",
+        "#   R   #",
+        "#       #",
+        "# r   R #",
+        "#       #",
+        "#T#####t#",
+    ],
+    "wall": [
+        "####s####",
+        "#   r   #",
+        "#R      #",
+        "#       #",
+        "******* #",
+        "#       #",
+        "#  R    #",
+        "#      r#",
+        "#T#####t#",
+    ],
+    "triple_wall": [
+        "####s####",
+        "#   r   #",
+        "#R      #",
+        "******* #",
+        "#   R   #",
+        "# *******",
+        "#   r   #",
+        "******* #",
+        "#  R    #",
+        "#      r#",
+        "#T#####t#",
+    ],
+    "treasure_island": [
+        "#####s#####",
+        "#       r #",
+        "# R       #",
+        "#       r #",
+        "# R       #",
+        "#       r #",
+        "# R     r #",
+        "#       r #",
+        "#T#######t#",
+    ],
+    "maze": [
+        "*s*********",
+        "*   r    t*",
+        "******** **",
+        "*  R      *",
+        "* *********",
+        "*     r   *",
+        "********* *",
+        "*   R     *",
+        "* *********",
+        "*        T*",
+        "***********",
+    ],
+    "tbone": [
+        "******s******",
+        "****** ******",
+        "****** ******",
+        "****** ******",
+        "****** ******",
+        "*R  R     r *",
+        "T           t",
+        "*************",
+    ],
+    "archipelago": [
+        "##############################################",
+        "#  r                                         #",
+        "#  *******               *******             #",
+        "#  *  R  *        r      *     *             #",
+        "#  *  R                  *  t            r   #",
+        "#  *  R  *               *     *             #",
+        "#  *******               *******             #",
+        "#               ***                          #",
+        "#               ***                          #",
+        "#               ***             r            #",
+        "#                                            #",
+        "#      s         r           ************    #",
+        "#                            *               #",
+        "#                            *       T       #",
+        "#                            *               #",
+        "#############################****************#",
+    ],
+}
+```
+
+```{python}
+TILE_REWARDS = {
+    "#": 0.0,
+    " ": 0.0,
+    "*": -20.0,
+    "s": 0.0,
+    "r": 0.5,
+    "t": 1.0,
+    "R": 0.1,
+    "T": 0.5,
+}
+```
+
+```{python}
+class GridWorld:
+    """Grid world read from a layout of characters, holding the rewards, the
+    value maps learned by the agent and the agent's current state.
+
+    Attributes:
+        grid_dictionary: Reward associated with each layout character.
+        rewards_grid: Current reward of every cell.
+        initial_rewards_grid: Reward of every cell at the start of an
+            episode.
+        layout_grid: Lower-case layout character of every cell.
+        start_state: Cell where every episode starts.
+        terminal_states: Cells that end an episode.
+        transient_reward_states: Cells whose reward is consumed when visited.
+        salient_states: Cells holding salience-prone rewards.
+        value_maps: Values learned by the agent, one map for the
+            non-salient rewards, hazards and movement costs under BASE_MAP
+            and one map for each salient state.
+        current_state: Cell currently occupied by the agent.
+        boundaries: Largest valid row and column indices.
+    """
+
+    def __init__(self, layout: list[str], grid_dictionary: dict[str, float] | None = None) -> None:
+        """Build the grid world.
+
+        Args:
+            layout: Rows of the grid, one character per cell.
+            grid_dictionary: Reward associated with each layout character.
+                Defaults to TILE_REWARDS.
+        """
+        (
+            self.grid_dictionary,
+            self.rewards_grid,
+            self.start_state,
+            self.terminal_states,
+            self.transient_reward_states,
+            self.salient_states,
+        ) = self.read_reward_grid(layout=layout, grid_dictionary=grid_dictionary)
+        self.initial_rewards_grid = self.rewards_grid.copy()
+        self.layout_grid = np.char.lower(np.array([list(row) for row in layout if len(row) > 0]))
+        self.value_maps: dict[MapKey, np.ndarray] = {
+            BASE_MAP: np.random.uniform(0, 0.01, size=self.rewards_grid.shape)
+        }
+        for salient_state in self.salient_states:
+
+            self.value_maps[salient_state] = np.zeros(self.rewards_grid.shape)
+
+        self.current_state = self.start_state
+
+        self.boundaries = tuple(bound - 1 for bound in self.rewards_grid.shape)
+
+    @staticmethod
+    def read_reward_grid(
+        layout: list[str], grid_dictionary: dict[str, float] | None = None
+    ) -> tuple[dict[str, float], np.ndarray, State, set[State], set[State], set[State]]:
+        """Turn a layout of characters into a reward grid and locate the
+        special cells.
+
+        Args:
+            layout: Rows of the grid, one character per cell.
+            grid_dictionary: Reward associated with each layout character.
+
+        Returns:
+            The reward dictionary, the reward grid, the start state and the
+            sets of terminal, transient reward and salient states.
+        """
+        if grid_dictionary is None:
+            grid_dictionary = dict(TILE_REWARDS)
+
+        grid = np.array([list(row) for row in layout if len(row) > 0])
+        lowered = np.char.lower(grid)
+
+        start_state = tuple(int(index) for index in np.argwhere(lowered == "s")[0])
+        terminal_states = {tuple(int(i) for i in index) for index in np.argwhere(lowered == "t")}
+        transient_reward_states = {
+            tuple(int(i) for i in index) for index in np.argwhere(lowered == "r")
+        }
+        salient_states = {
+            tuple(int(i) for i in index) for index in np.argwhere(np.isin(grid, ["R", "T"]))
+        }
+
+        rewards_grid = np.vectorize(grid_dictionary.get, otypes=[float])(grid)
+        return (
+            grid_dictionary,
+            rewards_grid,
+            start_state,
+            terminal_states,
+            transient_reward_states,
+            salient_states,
+        )
+
+    def is_terminal(self) -> bool:
+        """Check whether the current state ends the episode.
+
+        Returns:
+            True if the current state is a terminal state.
+        """
+        return self.current_state in self.terminal_states
+
+    def get_reward(self, state: State | None = None) -> float:
+        """Return the reward of a state.
+
+        Args:
+            state: Cell to query. Defaults to the current state.
+
+        Returns:
+            The reward of the cell.
+        """
+        y, x = self.current_state if state is None else state
+        return float(self.rewards_grid[y, x])
+
+    def reset_reward(self) -> None:
+        """Restore the transient rewards consumed during an episode."""
+        for y, x in self.transient_reward_states:
+
+            self.rewards_grid[y, x] = self.initial_rewards_grid[y, x]
+
+    def is_available(self, salient_state: State) -> bool:
+        """Check whether a salient reward can still be collected.
+
+        Args:
+            salient_state: Salient state to query.
+
+        Returns:
+            True if the salient reward has not been consumed.
+        """
+        return self.get_reward(salient_state) != 0
+
+    def get_value(self, map_key: MapKey, state: State | None = None) -> float:
+        """Return the value of a state in one value map.
+
+        Args:
+            map_key: BASE_MAP or the salient state owning the map.
+            state: Cell to query. Defaults to the current state.
+
+        Returns:
+            The value of the cell.
+        """
+        y, x = self.current_state if state is None else state
+        return float(self.value_maps[map_key][y, x])
+
+    def update_value(self, map_key: MapKey, value: float) -> None:
+        """Set the value of the current state in one value map.
+
+        Args:
+            map_key: BASE_MAP or the salient state owning the map.
+            value: New value of the current state.
+        """
+        y, x = self.current_state
+        self.value_maps[map_key][y, x] = value
+
+    def get_state(self, action: str) -> tuple[bool, State]:
+        """Return the state an action leads to.
+
+        Args:
+            action: One of up, down, left, right or stay.
+
+        Returns:
+            Whether the action is legal and the resulting state, which is the
+            current state when the action would leave the grid.
+        """
+        y, x = self.current_state
+        if action == "up":
+            next_state = (y + 1, x)
+        elif action == "down":
+            next_state = (y - 1, x)
+        elif action == "left":
+            next_state = (y, x - 1)
+        elif action == "right":
+            next_state = (y, x + 1)
+        elif action == "stay":
+            next_state = self.current_state
+        else:
+            raise Exception(f"Invalid Action {action}")
+
+        y, x = next_state
+        legal_y, legal_x = self.boundaries
+        if (0 <= x <= legal_x) and (0 <= y <= legal_y):
+            return True, next_state
+        return False, self.current_state
+
+    def update_state(self, state: State) -> None:
+        """Move the agent to a state, consuming a transient reward if present.
+
+        Args:
+            state: Cell the agent moves to.
+        """
+        self.current_state = state
+        if state in self.transient_reward_states:
+            self.rewards_grid[state] = 0
+
+    def reset_state(self) -> None:
+        """Move the agent back to the start state."""
+        self.current_state = self.start_state
+
+    def get_tiles(self) -> np.ndarray:
+        """Classify every cell into the tile types of TILE_NAMES.
+
+        Returns:
+            Integer grid indexing TILE_NAMES.
+        """
+        tiles = np.zeros(self.rewards_grid.shape, dtype=int)
+        tiles[self.layout_grid == "*"] = 1
+        tiles[(self.layout_grid == "r") & (self.rewards_grid != 0)] = 2
+        tiles[self.layout_grid == "t"] = 4
+        for y, x in self.salient_states:
+
+            if self.rewards_grid[y, x] != 0:
+                tiles[y, x] += 1
+
+        return tiles
+
+    def snapshot(self, error_buffer: list[float], value_grids: dict[str, np.ndarray]) -> Frame:
+        """Record the tiles, the value grids, the current state and the recent
+        prediction errors for one step of an episode.
+
+        Args:
+            error_buffer: Most recent prediction errors of the agent.
+            value_grids: Value grids to record, by name.
+
+        Returns:
+            The recorded frame.
+        """
+        return {
+            "tiles": self.get_tiles(),
+            **value_grids,
+            "state": np.array(self.current_state),
+            "error": np.asarray(error_buffer) - np.mean(error_buffer),
+        }
+```
+
+# Temporal Difference Agent
+
+```{python}
+class TDAgent:
+    """Epsilon-greedy temporal difference agent learning one value map for the
+    non-salient rewards, hazards and movement costs and one for each salient
+    reward, all from the true rewards.
+    A sensitization level, growing along a sigmoid every time a salient
+    reward is consumed, weights the salient maps only when choosing actions.
+
+    Attributes:
+        agent_tag: Name of the agent.
+        actions: Actions available to the agent.
+        world: Grid world the agent acts in.
+        error_buffer: Most recent prediction errors.
+        errors_history: Sum of the prediction errors in the current episode.
+        rewards_history: Sum of the rewards collected in the current episode.
+        salient_collected: Salient rewards collected in the current episode.
+        normal_collected: Non-salient rewards collected in the current episode.
+        revisits: Steps of the current episode spent on visited cells.
+        visited: Cells visited in the current episode.
+        frames: Recorded steps of the episodes chosen for recording.
+        alpha: Learning rate.
+        gamma: Discount factor.
+        min_eps: Lowest exploration rate.
+        eps: Current exploration rate.
+        salience_factor: One plus the growth rate of the sensitization; 1
+            leaves it unchanged.
+        fixed_salience: Sensitization held constant when set.
+        salience_capacity: Level at which the sensitization saturates.
+        sensitization: Weight given to the salient value maps when choosing.
+        movement_cost: Cost paid at every step.
+    """
+
+    def __init__(
+        self,
+        world: GridWorld,
+        alpha: float = 0.1,
+        gamma: float = 0.9,
+        min_eps: float = 0.1,
+        eps: float = 0.3,
+        salience_factor: float = 1.0,
+        fixed_salience: float | None = None,
+        salience_capacity: float = 1000.0,
+        agent_tag: str = "",
+        error_buffer: int = 20,
+        movement_cost: float = 0.15,
+        actions: tuple[str, ...] = ("up", "down", "left", "right"),
+    ) -> None:
+        """Build the agent.
+
+        Args:
+            world: Grid world the agent acts in.
+            alpha: Learning rate.
+            gamma: Discount factor.
+            min_eps: Lowest exploration rate.
+            eps: Initial exploration rate.
+            salience_factor: One plus the growth rate of the sensitization;
+                1 leaves it unchanged.
+            fixed_salience: Sensitization held constant when set.
+            salience_capacity: Level at which the sensitization saturates.
+            agent_tag: Name of the agent.
+            error_buffer: Number of recent prediction errors to keep.
+            movement_cost: Cost paid at every step.
+            actions: Actions available to the agent.
+        """
+        self.agent_tag = agent_tag
+
+        self.actions = actions
+        self.world = world
+
+        self.error_buffer = [0.0] * error_buffer
+        self.errors_history = 0.0
+        self.rewards_history = 0.0
+        self.salient_collected = 0
+        self.normal_collected = 0
+        self.revisits = 0
+        self.visited: set[State] = {world.start_state}
+        self.frames: dict[int, list[Frame]] = {}
+
+        self.alpha = alpha
+        self.gamma = gamma
+        self.min_eps = min_eps
+        self.eps = eps
+        self.salience_factor = salience_factor
+        self.fixed_salience = fixed_salience
+        self.salience_capacity = salience_capacity
+        self.sensitization = 1.0 if fixed_salience is None else fixed_salience
+        self.movement_cost = movement_cost
+
+    def grow_sensitization(self) -> None:
+        """Grow the sensitization along a logistic curve saturating at the
+        salience capacity."""
+        if self.fixed_salience is not None:
+            return
+        growth_rate = self.salience_factor - 1
+        self.sensitization += (
+            growth_rate * self.sensitization * (1 - self.sensitization / self.salience_capacity)
+        )
+
+    def active_maps(self) -> list[MapKey]:
+        """List the value maps driving behaviour, dropping the maps of
+        salient rewards already consumed in the episode.
+
+        Returns:
+            BASE_MAP followed by the salient states still available.
+        """
+        return [BASE_MAP] + [
+            state for state in self.world.salient_states if self.world.is_available(state)
+        ]
+
+    def map_weight(self, map_key: MapKey) -> float:
+        """Return the weight of a value map when choosing actions.
+
+        Args:
+            map_key: BASE_MAP or the salient state owning the map.
+
+        Returns:
+            1 for the base map, the sensitization for a salient map.
+        """
+        return 1.0 if map_key == BASE_MAP else self.sensitization
+
+    def value_grids(self) -> dict[str, np.ndarray]:
+        """Return the base value map, the sum of the active salient value
+        maps and their combination weighted as when choosing actions.
+
+        Returns:
+            The base, salient and decision value grids.
+        """
+        base_value = self.world.value_maps[BASE_MAP].copy()
+        salient_maps = [
+            self.world.value_maps[map_key] for map_key in self.active_maps() if map_key != BASE_MAP
+        ]
+        salient_value = np.sum(salient_maps, axis=0) if salient_maps else np.zeros_like(base_value)
+        return {
+            "base_value": base_value,
+            "salient_value": salient_value,
+            "decision_value": base_value + self.sensitization * salient_value,
+        }
+
+    def td_update(self, current_value: float, next_value: float, next_reward: float) -> tuple[float, float]:
+        """Compute the temporal difference error and the updated value.
+
+        Args:
+            current_value: Value of the current state.
+            next_value: Value of the next state.
+            next_reward: Reward received moving to the next state.
+
+        Returns:
+            The prediction error and the updated value of the current state.
+        """
+        error = next_reward + ((self.gamma * next_value) - current_value)
+        return error, current_value + (self.alpha * error)
+
+    def map_target(self, map_key: MapKey, legal: bool, next_state: State, reward: float) -> tuple[float, float]:
+        """Split the outcome of an action into the reward and next value seen
+        by one value map.
+
+        Args:
+            map_key: BASE_MAP or the salient state owning the map.
+            legal: Whether the action stays inside the grid.
+            next_state: State the action leads to.
+            reward: True reward of the next state.
+
+        Returns:
+            The reward and the value of the next state for the map.
+        """
+        if map_key == BASE_MAP:
+            if not legal:
+                return -self.movement_cost, -abs(self.world.get_value(BASE_MAP))
+            normal_reward = 0.0 if next_state in self.world.salient_states else reward
+            return normal_reward - self.movement_cost, self.world.get_value(BASE_MAP, next_state)
+        if legal and next_state == map_key:
+            return reward, 0.0
+        return 0.0, self.world.get_value(map_key, next_state)
+
+    def evaluate_action(
+        self, action: str, active_maps: list[MapKey]
+    ) -> tuple[float, dict[MapKey, float], float, State]:
+        """Evaluate an action without taking it.
+
+        Args:
+            action: Action to evaluate.
+            active_maps: Value maps driving behaviour, as returned by
+                active_maps.
+
+        Returns:
+            The decision value of the action, the updated value of the
+            current state in each active map, the summed prediction error and
+            the state the action leads to.
+        """
+        legal, next_state = self.world.get_state(action)
+        reward = self.world.get_reward(next_state) if legal else 0.0
+
+        score = 0.0
+        updated_values = {}
+        total_error = 0.0
+        for map_key in active_maps:
+
+            map_reward, next_value = self.map_target(map_key, legal, next_state, reward)
+            error, updated_values[map_key] = self.td_update(
+                current_value=self.world.get_value(map_key),
+                next_value=next_value,
+                next_reward=map_reward,
+            )
+            score += self.map_weight(map_key) * (map_reward + self.gamma * next_value)
+            total_error += error
+
+        return score, updated_values, total_error, next_state
+
+    def pick_action(self) -> str:
+        """Choose an action with an epsilon-greedy policy on the decision
+        values, updating the value maps of the current state when acting
+        greedily.
+
+        Returns:
+            The chosen action.
+        """
+        active_maps = self.active_maps()
+        if np.random.uniform(0, 1) <= self.eps:
+            chosen_action = str(np.random.choice(self.actions))
+            _, _, chosen_error, chosen_state = self.evaluate_action(chosen_action, active_maps)
+        else:
+            chosen_score = -np.inf
+            for action in self.actions:
+
+                score, updated_values, error, next_state = self.evaluate_action(action, active_maps)
+                if score > chosen_score:
+                    chosen_score = score
+                    chosen_action = action
+                    chosen_values = updated_values
+                    chosen_error = error
+                    chosen_state = next_state
+
+            for map_key, value in chosen_values.items():
+
+                self.world.update_value(map_key, value)
+
+        self.rewards_history += self.world.get_reward(chosen_state)
+        self.errors_history += chosen_error
+
+        self.error_buffer = self.error_buffer[1:]
+        self.error_buffer.append(chosen_error)
+
+        return chosen_action
+
+    def take_action(self, action: str) -> None:
+        """Move the agent, growing the sensitization when a salient reward is
+        consumed and counting collected rewards and revisited cells.
+
+        Args:
+            action: Action to take.
+        """
+        if action is None:
+            raise Exception("Action is None")
+        legal, state = self.world.get_state(action)
+        reward = self.world.get_reward(state)
+        if legal and state in self.world.salient_states and reward != 0:
+            self.grow_sensitization()
+        if legal and state in self.world.transient_reward_states and reward != 0:
+            if state in self.world.salient_states:
+                self.salient_collected += 1
+            else:
+                self.normal_collected += 1
+        self.revisits += state in self.visited
+        self.visited.add(state)
+        self.world.update_state(state)
+
+    def reset_episode(self) -> None:
+        """Reset the world and the per-episode records."""
+        self.world.reset_state()
+        self.world.reset_reward()
+        self.errors_history = 0.0
+        self.rewards_history = 0.0
+        self.salient_collected = 0
+        self.normal_collected = 0
+        self.revisits = 0
+        self.visited = {self.world.start_state}
+        self.error_buffer = [0.0] * len(self.error_buffer)
+
+    def simulate(
+        self,
+        max_iter: int = 1000,
+        max_steps: int = 300,
+        decay_ratio: int = 10,
+        record_iterations: tuple[int, ...] = (),
+    ) -> pd.DataFrame:
+        """Run episodes, linearly decaying exploration over the first
+        max_iter // decay_ratio of them.
+
+        Args:
+            max_iter: Index of the last episode.
+            max_steps: Largest number of steps in an episode.
+            decay_ratio: Fraction of the episodes, as a divisor, over which
+                exploration decays.
+            record_iterations: Episodes whose steps are recorded in frames.
+
+        Returns:
+            Steps, rewards, summed prediction errors, outcome, collected
+            rewards, revisit rate and sensitization of every episode.
+        """
+        iteration = 0
+        step = 0
+        eps_decay = (self.eps - self.min_eps) / (max_iter // decay_ratio)
+        self.frames = {recorded: [] for recorded in record_iterations}
+
+        rows = []
+        while iteration <= max_iter:
+
+            if self.world.is_terminal() or step > max_steps:
+                terminal = self.world.is_terminal()
+                salient_goal = terminal and self.world.current_state in self.world.salient_states
+                rows.append(
+                    {
+                        "iteration": iteration,
+                        "steps": step,
+                        "reward": self.rewards_history,
+                        "error": self.errors_history,
+                        "salient_goal": float(salient_goal),
+                        "timeout": float(not terminal),
+                        "salient_boxes": self.salient_collected,
+                        "normal_boxes": self.normal_collected,
+                        "revisit_rate": self.revisits / max(step, 1),
+                        "sensitization": self.sensitization,
+                    }
+                )
+                self.reset_episode()
+
+                iteration += 1
+                step = 0
+                self.eps = max(self.eps - eps_decay, self.min_eps)
+            else:
+                self.take_action(self.pick_action())
+                if iteration in self.frames:
+                    frame = self.world.snapshot(self.error_buffer, self.value_grids())
+                    frame["cumulative_reward"] = np.asarray(self.rewards_history)
+                    self.frames[iteration].append(frame)
+                step += 1
+
+        return pd.DataFrame(rows)
+```
+
+```{python}
+def run_simulation(
+    agent_name: str,
+    agent_kwargs: dict[str, float],
+    world: str,
+    max_iter: int = 10,
+    max_steps: int = 100,
+    smooth_window: int = 30,
+    seed: int = 0,
+) -> tuple[pd.DataFrame, list[Frame]]:
+    """Simulate one agent in one world.
+
+    Args:
+        agent_name: Name of the agent.
+        agent_kwargs: Keyword arguments passed to TDAgent.
+        world: Key of the layout in GRID_WORLDS.
+        max_iter: Index of the last episode.
+        max_steps: Largest number of steps in an episode.
+        smooth_window: Width of the rolling mean applied to the metrics.
+        seed: Seed of the random number generator.
+
+    Returns:
+        The smoothed metrics of every episode, and the recorded frames of the
+        last episode.
+    """
+    np.random.seed(seed)
+    grid_world = GridWorld(layout=GRID_WORLDS[world])
+    agent = TDAgent(world=grid_world, agent_tag=f"{agent_name}_{world}", **agent_kwargs)
+    sim_summary = agent.simulate(
+        max_iter=max_iter, max_steps=max_steps, record_iterations=(max_iter,)
+    )
+    metrics = [column for column in sim_summary.columns if column != "iteration"]
+    smoothed = (
+        sim_summary[metrics]
+        .astype("float")
+        .rolling(window=min(smooth_window, max_iter // 10))
+        .mean()
+        .bfill()
+        .astype("float32")
+        .add_prefix("smooth_")
+    )
+    sim_summary = pd.concat([sim_summary[["iteration"]], smoothed], axis=1)
+    sim_summary["world"] = world
+    sim_summary["agent"] = agent_name
+    sim_summary["seed"] = seed
+    return sim_summary, agent.frames[max_iter]
+```
+
+```{python}
+#| code-summary: "Show plotting code"
+def make_world_grid(n_panels: int, n_cols: int = 4, size: float = 3.0) -> tuple[plt.Figure, np.ndarray]:
+    """Create a grid of axes with one panel per world and a spare panel for
+    the legend.
+
+    Args:
+        n_panels: Number of worlds.
+        n_cols: Number of columns.
+        size: Height of a row in inches.
+
+    Returns:
+        The figure and the flattened array of axes, the last one reserved for
+        the legend.
+    """
+    n_rows = int(np.ceil((n_panels + 1) / n_cols))
+    fig, axs = plt.subplots(n_rows, n_cols, figsize=(size * 1.35 * n_cols, size * n_rows), layout="constrained")
+    axs = axs.flatten()
+    for ax in axs[n_panels:]:
+
+        ax.axis("off")
+
+    return fig, axs
+
+
+def draw_tiles(ax: plt.Axes, tiles: np.ndarray) -> mpl.image.AxesImage:
+    """Draw a tile grid on an axis.
+
+    Args:
+        ax: Axis to draw on.
+        tiles: Integer grid indexing TILE_NAMES.
+
+    Returns:
+        The drawn image.
+    """
+    image = ax.imshow(tiles, cmap=TILE_COLORS, vmin=-0.5, vmax=len(TILE_NAMES) - 0.5)
+    clear_axis(ax)
+    return image
+
+
+def clear_axis(ax: plt.Axes) -> None:
+    """Remove ticks, grid lines and spines from an axis showing a grid.
+
+    Args:
+        ax: Axis to clear.
+    """
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.grid(False)
+    for spine in ax.spines.values():
+
+        spine.set_visible(False)
+
+
+def plot_worlds(world_names: dict[str, str]) -> plt.Figure:
+    """Plot the layout of every world.
+
+    Args:
+        world_names: Display name of each world.
+
+    Returns:
+        The figure.
+    """
+    fig, axs = make_world_grid(len(world_names))
+    for ax, (world, name) in zip(axs, world_names.items()):
+
+        grid_world = GridWorld(layout=GRID_WORLDS[world])
+        draw_tiles(ax, grid_world.get_tiles())
+        y, x = grid_world.start_state
+        ax.scatter(x, y, s=60, color="black", edgecolor="white", linewidth=1.2, zorder=3)
+        ax.set_title(name)
+
+    handles = [
+        Patch(facecolor=TILE_COLORS(index), edgecolor="#bbbbbb", label=name)
+        for index, name in enumerate(TILE_NAMES)
+    ]
+    handles.append(
+        mpl.lines.Line2D([], [], marker="o", linestyle="none", markersize=8, color="black", label="Start")
+    )
+    axs[-1].legend(handles=handles, loc="center", fontsize=10)
+    return fig
+
+
+def summarize_seeds(sim_summaries: pd.DataFrame, confidence: float = 0.95) -> pd.DataFrame:
+    """Average every smoothed metric across seeds, with a t-based confidence
+    interval of the mean clipped to the range of the seeds.
+
+    Args:
+        sim_summaries: Summaries returned by run_simulation for every seed.
+        confidence: Coverage of the interval.
+
+    Returns:
+        The mean, lower and upper bound of every metric, indexed by world,
+        agent and episode, with columns indexed by statistic and metric.
+    """
+    metrics = [column for column in sim_summaries.columns if column.startswith("smooth_")]
+    grouped = sim_summaries.groupby(["world", "agent", "iteration"])[metrics]
+    mean = grouped.mean()
+    n_seeds = sim_summaries["seed"].nunique()
+    half_width = grouped.sem() * stats.t.ppf((1 + confidence) / 2, n_seeds - 1)
+    low = (mean - half_width).clip(lower=grouped.min())
+    high = (mean + half_width).clip(upper=grouped.max())
+    return pd.concat({"mean": mean, "low": low, "high": high}, axis=1)
+
+
+def plot_metric(
+    seed_summary: pd.DataFrame,
+    metric: str,
+    label: str,
+    agent_styles: dict[str, dict[str, object]],
+    world_names: dict[str, str],
+    log_scale: bool = False,
+) -> plt.Figure:
+    """Plot a smoothed metric across episodes for every agent, one panel per
+    world, as the mean across seeds with its confidence interval.
+
+    Args:
+        seed_summary: Summary returned by summarize_seeds.
+        metric: Column to plot.
+        label: Label of the y axis.
+        agent_styles: Display name, color and line style of each agent.
+        world_names: Display name of each world.
+        log_scale: Whether to use a logarithmic y axis.
+
+    Returns:
+        The figure.
+    """
+    fig, axs = make_world_grid(len(world_names))
+    for ax, (world, name) in zip(axs, world_names.items()):
+
+        for agent, style in agent_styles.items():
+
+            agent_summary = seed_summary.loc[(world, agent)]
+            mean = agent_summary[("mean", metric)]
+            low = agent_summary[("low", metric)]
+            if log_scale:
+                low = low.clip(lower=mean.min())
+            ax.fill_between(
+                agent_summary.index,
+                low,
+                agent_summary[("high", metric)],
+                color=style["color"],
+                alpha=0.2,
+                linewidth=0,
+            )
+            ax.plot(
+                agent_summary.index,
+                mean,
+                color=style["color"],
+                linestyle=style["linestyle"],
+                linewidth=1,
+                label=style["name"],
+            )
+
+        ax.set_title(name)
+        ax.set_ylabel(label)
+        ax.set_xlabel("Episode")
+        ax.grid(axis="x", visible=False)
+        if log_scale:
+            ax.set_yscale("log")
+
+    handles, labels = axs[0].get_legend_handles_labels()
+    axs[-1].legend(handles, labels, loc="center", fontsize=10, title="Agent")
+    return fig
+
+
+def varying_worlds(seed_summary: pd.DataFrame, metric: str, world_names: dict[str, str]) -> dict[str, str]:
+    """Select the worlds where a metric changes across episodes or agents.
+
+    Args:
+        seed_summary: Summary returned by summarize_seeds.
+        metric: Column to inspect.
+        world_names: Display name of each world.
+
+    Returns:
+        The display names of the worlds where the mean metric is not
+        constant.
+    """
+    n_unique = seed_summary[("mean", metric)].groupby(level="world").nunique()
+    return {world: name for world, name in world_names.items() if n_unique[world] > 1}
+
+
+class PaletteGifWriter(PillowWriter):
+    """GIF writer mapping every frame to a fixed palette, so that colors
+    covering few pixels are never dropped."""
+
+    def __init__(self, palette_colors: np.ndarray, fps: int = 5) -> None:
+        """Build the writer.
+
+        Args:
+            palette_colors: RGBA colors of the palette, at most 256.
+            fps: Frames per second.
+        """
+        super().__init__(fps=fps)
+        palette = np.round(palette_colors[:, :3] * 255).astype(np.uint8).flatten().tolist()
+        self.palette = Image.new("P", (1, 1))
+        self.palette.putpalette(palette + [0] * (768 - len(palette)))
+
+    def finish(self) -> None:
+        """Quantize the grabbed frames and save them as GIF."""
+        frames = [
+            frame.convert("RGB").quantize(palette=self.palette, dither=Image.Dither.NONE)
+            for frame in self._frames
+        ]
+        frames[0].save(
+            self.outfile, save_all=True, append_images=frames[1:], duration=int(1000 / self.fps), loop=0
+        )
+
+
+def value_norm(values: np.ndarray) -> colors.Normalize:
+    """Build a color normalization for a set of value grids, linear from 0
+    when every value is positive and symmetric logarithmic otherwise.
+
+    Args:
+        values: Value grids to normalize.
+
+    Returns:
+        The normalization.
+    """
+    limit = max(np.abs(values).max(), 1e-6)
+    if values.min() >= 0:
+        return colors.Normalize(vmin=0, vmax=limit)
+    return colors.SymLogNorm(linthresh=0.1, vmin=-limit, vmax=limit)
+
+
+def save_episode_animation(
+    frames_by_agent: dict[str, list[Frame]],
+    agent_styles: dict[str, dict[str, object]],
+    world_name: str,
+    file_path: Path,
+    max_frames: int = 200,
+    fps: int = 5,
+    width: float = 7.4,
+    dpi: int = 100,
+) -> Path:
+    """Save as GIF the environment and the base, salient and decision value
+    grids of each agent at every step of an episode, above the cumulative
+    reward of every agent. The four grids of an agent fill one row, or a two
+    by two block for wide worlds, and each value grid has one color scale
+    shared by the agents.
+
+    Args:
+        frames_by_agent: Recorded frames of each agent.
+        agent_styles: Display name, color and line style of each agent.
+        world_name: Display name of the world.
+        file_path: Path of the GIF.
+        max_frames: Largest number of steps shown.
+        fps: Frames per second.
+        width: Width of the GIF in inches.
+        dpi: Resolution of the GIF.
+
+    Returns:
+        The path of the GIF.
+    """
+    value_panels = {
+        "base_value": "Base Value",
+        "salient_value": "Salient Value",
+        "decision_value": "Decision Value",
+    }
+    panel_titles = {"environment": "Environment", **value_panels}
+    agents = list(frames_by_agent)
+    n_frames = min(max(len(frames) for frames in frames_by_agent.values()), max_frames)
+    rows, cols = frames_by_agent[agents[0]][0]["tiles"].shape
+    aspect = cols / rows
+
+    n_cols = 4 if aspect <= 2 else 2
+    block_rows = len(panel_titles) // n_cols
+    map_rows = len(agents) * block_rows
+    map_height = (width - 0.4) / n_cols / aspect + 0.3
+    fig = plt.figure(figsize=(width, map_height * map_rows + 2.9), layout="constrained")
+    grid = fig.add_gridspec(map_rows + 2, n_cols, height_ratios=[map_height] * map_rows + [0.45 if n_cols == 2 else 0.3, 1.7])
+
+    def panel_axis(agent_index: int, panel_index: int) -> plt.Axes:
+        """Create the axis of one panel of one agent.
+
+        Args:
+            agent_index: Position of the agent.
+            panel_index: Position of the panel in panel_titles.
+
+        Returns:
+            The axis.
+        """
+        return fig.add_subplot(
+            grid[agent_index * block_rows + panel_index // n_cols, panel_index % n_cols]
+        )
+
+    norms = {
+        name: value_norm(np.stack([frame[name] for frames in frames_by_agent.values() for frame in frames]))
+        for name in value_panels
+    }
+    salient_colormap = colors.LinearSegmentedColormap.from_list("salient", COLORMAP(np.linspace(0.5, 1, 128)))
+
+    artists = []
+    for agent_index, agent in enumerate(agents):
+
+        frames = frames_by_agent[agent]
+        style = agent_styles[agent]
+        axes = {name: panel_axis(agent_index, index) for index, name in enumerate(panel_titles)}
+
+        tiles_image = draw_tiles(axes["environment"], frames[0]["tiles"])
+        marker = axes["environment"].scatter(
+            frames[0]["state"][1], frames[0]["state"][0], s=30, color="black", edgecolor="white", linewidth=1, zorder=3
+        )
+        axes["environment"].set_ylabel(style["name"], color=style["color"], fontsize=10, fontweight="bold")
+
+        value_images = {}
+        for name in value_panels:
+
+            colormap = salient_colormap if norms[name].vmin == 0 else COLORMAP
+            value_images[name] = axes[name].imshow(frames[0][name], cmap=colormap, norm=norms[name])
+            clear_axis(axes[name])
+
+        for name, axis in axes.items():
+
+            if agent_index == 0 or block_rows > 1:
+                axis.set_title(panel_titles[name], fontsize=9)
+
+        artists.append((frames, tiles_image, marker, value_images))
+
+    if n_cols == 4:
+        colorbar_axes = [fig.add_subplot(grid[map_rows, column]) for column in range(1, 4)]
+        fig.add_subplot(grid[map_rows, 0]).axis("off")
+    else:
+        colorbar_grid = grid[map_rows, :].subgridspec(1, 3, wspace=0.15)
+        colorbar_axes = [fig.add_subplot(colorbar_grid[0, column]) for column in range(3)]
+
+    for colorbar_ax, name in zip(colorbar_axes, value_panels):
+
+        colorbar = fig.colorbar(artists[0][3][name], cax=colorbar_ax, orientation="horizontal")
+        colorbar.ax.tick_params(labelsize=7)
+        colorbar.ax.grid(False)
+        if isinstance(norms[name], colors.SymLogNorm):
+            exponents = np.arange(np.floor(np.log10(max(norms[name].vmax, 1))) + 1)
+            powers = 10.0 ** exponents[::-int(np.ceil(len(exponents) / 2))]
+            colorbar.set_ticks(np.concatenate([-powers, [0], powers[::-1]]))
+        colorbar.formatter = mpl.ticker.FuncFormatter(lambda value, _: f"{value:g}")
+        colorbar.update_ticks()
+        if n_cols != 4:
+            label = colorbar.ax.text(
+                0.5, 1.25, value_panels[name], transform=colorbar.ax.transAxes, ha="center", va="bottom", fontsize=8
+            )
+            label.set_in_layout(False)
+
+    reward_ax = fig.add_subplot(grid[map_rows + 1, :])
+    rewards_by_agent = {
+        agent: np.array([float(frame["cumulative_reward"]) for frame in frames])[:n_frames]
+        for agent, frames in frames_by_agent.items()
+    }
+    all_rewards = np.concatenate([[0.0], *rewards_by_agent.values()])
+    reward_padding = max(np.ptp(all_rewards) * 0.08, 0.1)
+    reward_ax.set_xlim(0, max(n_frames - 1, 1))
+    reward_ax.set_ylim(all_rewards.min() - reward_padding, all_rewards.max() + reward_padding)
+    reward_ax.axhline(0, color="gray", linewidth=0.6, linestyle=":")
+    reward_ax.set_ylabel("Cumulative Reward")
+    reward_ax.set_xlabel("Step")
+    reward_ax.xaxis.set_major_locator(mpl.ticker.MaxNLocator(integer=True))
+    reward_ax.grid(axis="x", visible=False)
+    reward_lines = {
+        agent: reward_ax.plot(
+            [],
+            [],
+            color=agent_styles[agent]["color"],
+            linestyle=agent_styles[agent]["linestyle"],
+            linewidth=1.8,
+            label=agent_styles[agent]["name"],
+        )[0]
+        for agent in agents
+    }
+    fig.legend(handles=list(reward_lines.values()), ncol=len(agents), fontsize=8, loc="outside lower center")
+
+    suptitle = fig.suptitle("", fontsize=11)
+
+    def update(step: int) -> list:
+        """Draw one step of the episode.
+
+        Args:
+            step: Step to draw.
+
+        Returns:
+            An empty list, as blitting is not used.
+        """
+        for agent, line in reward_lines.items():
+
+            shown = rewards_by_agent[agent][: step + 1]
+            line.set_data(np.arange(len(shown)), shown)
+
+        for frames, tiles_image, marker, value_images in artists:
+
+            frame = frames[min(step, len(frames) - 1)]
+            tiles_image.set_data(frame["tiles"])
+            marker.set_offsets([frame["state"][1], frame["state"][0]])
+            for name, value_image in value_images.items():
+
+                value_image.set_data(frame[name])
+
+        suptitle.set_text(f"{world_name} - Step {step + 1}")
+        return []
+
+    animation = FuncAnimation(fig, update, frames=range(n_frames))
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    animation.save(file_path, writer=PaletteGifWriter(GIF_PALETTE, fps=fps), dpi=dpi)
+    plt.close(fig)
+    return file_path
+```
+
+# Define Variables
+
+```{python}
+MAX_ITER = 15000
+MAX_STEPS = 1000
+SEEDS = list(range(20))
+FIXED_SALIENCE = 1000.0
+
+WORLD_NAMES = {
+    "treasure_island": "Treasure Island",
+    "grid": "Grid",
+    "wall": "Wall",
+    "triple_wall": "Triple Wall",
+    "tbone": "TBone",
+    "maze": "Maze",
+    "archipelago": "Archipelago",
+}
+AGENTS = {
+    "normal": {},
+    "fixed": {"fixed_salience": FIXED_SALIENCE},
+    "addicted_001": {"salience_factor": 1.01},
+    "addicted_005": {"salience_factor": 1.05},
+    "addicted_01": {"salience_factor": 1.1},
+}
+AGENT_STYLES = {
+    "normal": {"name": "Normal", "color": COLORMAP(0.05), "linestyle": "-"},
+    "fixed": {"name": "Fixed Reward", "color": COLORMAP(0.3), "linestyle": "--"},
+    "addicted_001": {"name": "Salience 1.01", "color": COLORMAP(0.65), "linestyle": "-"},
+    "addicted_005": {"name": "Salience 1.05", "color": COLORMAP(0.8), "linestyle": "-"},
+    "addicted_01": {"name": "Salience 1.1", "color": COLORMAP(0.95), "linestyle": "-"},
+}
+ANIMATED_AGENTS = ["normal", "fixed", "addicted_01"]
+```
+
+```{python}
+fig = plot_worlds(WORLD_NAMES)
+plt.show()
+```
+
+# Simulations
+
+```{python}
+runs = [
+    (world, agent_name, agent_kwargs, seed)
+    for world in WORLD_NAMES
+    for agent_name, agent_kwargs in AGENTS.items()
+    for seed in SEEDS
+]
+results = Parallel(n_jobs=-1)(
+    delayed(run_simulation)(
+        agent_name=agent_name,
+        agent_kwargs=agent_kwargs,
+        world=world,
+        max_iter=MAX_ITER,
+        max_steps=MAX_STEPS,
+        seed=seed,
+    )
+    for world, agent_name, agent_kwargs, seed in runs
+)
+
+sim_summaries = pd.concat([sim_summary for sim_summary, _ in results], ignore_index=True)
+seed_summary = summarize_seeds(sim_summaries)
+last_episodes = {
+    (world, agent_name): frames
+    for (world, agent_name, _, seed), (_, frames) in zip(runs, results)
+    if seed == SEEDS[0]
+}
+```
+
+# Salience Sensitivity Analysis
+
+::: {.panel-tabset}
+
+## Steps
+
+```{python}
+fig = plot_metric(seed_summary, "smooth_steps", "Steps", AGENT_STYLES, WORLD_NAMES)
+plt.show()
+```
+
+## Reward
+
+```{python}
+fig = plot_metric(seed_summary, "smooth_reward", "Reward", AGENT_STYLES, WORLD_NAMES)
+plt.show()
+```
+
+## Error
+
+```{python}
+fig = plot_metric(seed_summary, "smooth_error", "Summed Prediction Error", AGENT_STYLES, WORLD_NAMES)
+plt.show()
+```
+
+## Outcome
+
+```{python}
+fig = plot_metric(
+    seed_summary,
+    "smooth_salient_goal",
+    "Salient Goal Share",
+    AGENT_STYLES,
+    varying_worlds(seed_summary, "smooth_salient_goal", WORLD_NAMES),
+)
+plt.show()
+```
+
+```{python}
+fig = plot_metric(
+    seed_summary,
+    "smooth_timeout",
+    "Time-out Share",
+    AGENT_STYLES,
+    varying_worlds(seed_summary, "smooth_timeout", WORLD_NAMES),
+)
+plt.show()
+```
+
+## Collected Rewards
+
+```{python}
+fig = plot_metric(
+    seed_summary,
+    "smooth_salient_boxes",
+    "Salient Rewards",
+    AGENT_STYLES,
+    varying_worlds(seed_summary, "smooth_salient_boxes", WORLD_NAMES),
+)
+plt.show()
+```
+
+```{python}
+fig = plot_metric(
+    seed_summary,
+    "smooth_normal_boxes",
+    "Non-salient Rewards",
+    AGENT_STYLES,
+    varying_worlds(seed_summary, "smooth_normal_boxes", WORLD_NAMES),
+)
+plt.show()
+```
+
+## Sensitization
+
+```{python}
+fig = plot_metric(seed_summary, "smooth_sensitization", "Sensitization", AGENT_STYLES, WORLD_NAMES, log_scale=True)
+plt.show()
+```
+
+## Revisits
+
+```{python}
+fig = plot_metric(seed_summary, "smooth_revisit_rate", "Revisit Rate", AGENT_STYLES, WORLD_NAMES)
+plt.show()
+```
+
+:::
+
+# Agents Behaviour
+
+::: {.panel-tabset}
+
+```{python}
+#| output: asis
+for world, world_name in WORLD_NAMES.items():
+
+    print(f"## {world_name}\n")
+    file_name = f"td_learning_{world}.gif"
+    save_episode_animation(
+        frames_by_agent={agent: last_episodes[(world, agent)] for agent in ANIMATED_AGENTS},
+        agent_styles=AGENT_STYLES,
+        world_name=world_name,
+        file_path=Path(RESULTS_PATH, file_name),
+    )
+    print(f"\n![Last episode of each agent, {world_name}](results/gif_images/{file_name}){{width=100%}}\n")
+```
+
+:::
+
+# Hardware and Requirements
+
+Here you can find the hardware and python requirements used for building this post.
+
+```{python}
+%watermark
+```
+
+```{python}
+%watermark --iversions
+```

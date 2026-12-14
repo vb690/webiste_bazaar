@@ -2,7 +2,7 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url>
     <loc>https://vb690.github.io/webiste_bazaar/license.html</loc>
-    <lastmod>2026-11-18T14:55:16.458Z</lastmod>
+    <lastmod>2026-12-10T15:26:36.591Z</lastmod>
   </url>
   <url>
     <loc>https://vb690.github.io/webiste_bazaar/ai-assistance.html</loc>
@@ -10,15 +10,15 @@
   </url>
   <url>
     <loc>https://vb690.github.io/webiste_bazaar/posts/tutorials/jax_tutorial/1_jax_basics.html</loc>
-    <lastmod>2026-03-31T13:05:47.903Z</lastmod>
+    <lastmod>2026-12-10T15:26:36.593Z</lastmod>
   </url>
   <url>
     <loc>https://vb690.github.io/webiste_bazaar/posts/tutorials/jax_tutorial/2_set_up.html</loc>
-    <lastmod>2026-03-31T13:05:56.948Z</lastmod>
+    <lastmod>2026-12-10T15:26:36.593Z</lastmod>
   </url>
   <url>
     <loc>https://vb690.github.io/webiste_bazaar/posts/tutorials/jax_tutorial/3_linear_model.html</loc>
-    <lastmod>2026-11-18T14:35:54.838Z</lastmod>
+    <lastmod>2026-12-10T15:26:36.593Z</lastmod>
   </url>
   <url>
     <loc>https://vb690.github.io/webiste_bazaar/posts/tutorials/kalman_bayesian_filters_tutorial/1_gh_filter.html</loc>
@@ -30,23 +30,23 @@
   </url>
   <url>
     <loc>https://vb690.github.io/webiste_bazaar/posts/blog_posts/ab_test_gp.html</loc>
-    <lastmod>2026-11-18T14:35:54.838Z</lastmod>
+    <lastmod>2026-12-10T15:26:36.591Z</lastmod>
   </url>
   <url>
     <loc>https://vb690.github.io/webiste_bazaar/posts/blog_posts/hail_risk_estimation.html</loc>
-    <lastmod>2026-11-18T14:35:54.838Z</lastmod>
+    <lastmod>2026-12-10T15:26:36.592Z</lastmod>
   </url>
   <url>
     <loc>https://vb690.github.io/webiste_bazaar/posts/blog_posts/lin_ucb_jax.html</loc>
-    <lastmod>2026-03-31T13:05:36.559Z</lastmod>
+    <lastmod>2026-12-10T15:26:36.592Z</lastmod>
   </url>
   <url>
     <loc>https://vb690.github.io/webiste_bazaar/posts/blog_posts/covid_exponential_smoothing.html</loc>
-    <lastmod>2026-12-01T18:43:37.716Z</lastmod>
+    <lastmod>2026-12-10T15:26:36.592Z</lastmod>
   </url>
   <url>
     <loc>https://vb690.github.io/webiste_bazaar/posts/blog_posts/index.html</loc>
-    <lastmod>2026-12-02T16:10:11.782Z</lastmod>
+    <lastmod>2025-03-24T09:06:12.523Z</lastmod>
   </url>
   <url>
     <loc>https://vb690.github.io/webiste_bazaar/posts/tutorials/index.html</loc>
@@ -58,7 +58,7 @@
   </url>
   <url>
     <loc>https://vb690.github.io/webiste_bazaar/posts/tutorials/jax_tutorial/4_neural_networks.html</loc>
-    <lastmod>2026-12-01T14:37:53.798Z</lastmod>
+    <lastmod>2026-12-10T15:26:36.596Z</lastmod>
   </url>
   <url>
     <loc>https://vb690.github.io/webiste_bazaar/posts/tutorials/jax_tutorial/index.html</loc>
@@ -66,22 +66,26 @@
   </url>
   <url>
     <loc>https://vb690.github.io/webiste_bazaar/posts/tutorials/jax_tutorial/5_forecasting.html</loc>
-    <lastmod>2026-11-23T21:29:49.255Z</lastmod>
+    <lastmod>2026-12-10T15:26:36.596Z</lastmod>
   </url>
   <url>
     <loc>https://vb690.github.io/webiste_bazaar/talks.html</loc>
-    <lastmod>2026-11-18T14:45:48.466Z</lastmod>
+    <lastmod>2026-12-10T15:26:36.597Z</lastmod>
   </url>
   <url>
     <loc>https://vb690.github.io/webiste_bazaar/index.html</loc>
-    <lastmod>2026-11-18T14:37:21.530Z</lastmod>
+    <lastmod>2026-12-10T15:26:36.591Z</lastmod>
   </url>
   <url>
     <loc>https://vb690.github.io/webiste_bazaar/posts/blog_posts/visualize_gradient_descent.html</loc>
-    <lastmod>2026-12-02T12:54:11.963Z</lastmod>
+    <lastmod>2026-12-10T15:26:36.593Z</lastmod>
   </url>
   <url>
     <loc>https://vb690.github.io/webiste_bazaar/posts/blog_posts/mrp_bush_support_1988.html</loc>
-    <lastmod>2026-12-01T19:26:05.268Z</lastmod>
+    <lastmod>2026-12-10T15:26:42.653Z</lastmod>
+  </url>
+  <url>
+    <loc>https://vb690.github.io/webiste_bazaar/posts/blog_posts/td_learning_salience.html</loc>
+    <lastmod>2026-12-11T15:26:54.917Z</lastmod>
   </url>
 </urlset>
