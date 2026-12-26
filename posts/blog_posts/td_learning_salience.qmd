@@ -437,12 +437,10 @@ class TDAgent:
         actions: Actions available to the agent.
         world: Grid world the agent acts in.
         error_buffer: Most recent prediction errors.
-        errors_history: Sum of the prediction errors in the current episode.
         rewards_history: Sum of the rewards collected in the current episode.
         salient_collected: Salient rewards collected in the current episode.
         normal_collected: Non-salient rewards collected in the current episode.
-        revisits: Steps of the current episode spent on visited cells.
-        visited: Cells visited in the current episode.
+        hazard_hits: Hazard cells entered in the current episode.
         frames: Recorded steps of the episodes chosen for recording.
         alpha: Learning rate.
         gamma: Discount factor.
@@ -494,12 +492,10 @@ class TDAgent:
         self.world = world
 
         self.error_buffer = [0.0] * error_buffer
-        self.errors_history = 0.0
         self.rewards_history = 0.0
         self.salient_collected = 0
         self.normal_collected = 0
-        self.revisits = 0
-        self.visited: set[State] = {world.start_state}
+        self.hazard_hits = 0
         self.frames: dict[int, list[Frame]] = {}
 
         self.alpha = alpha
@@ -661,7 +657,6 @@ class TDAgent:
                 self.world.update_value(map_key, value)
 
         self.rewards_history += self.world.get_reward(chosen_state)
-        self.errors_history += chosen_error
 
         self.error_buffer = self.error_buffer[1:]
         self.error_buffer.append(chosen_error)
@@ -670,7 +665,7 @@ class TDAgent:
 
     def take_action(self, action: str) -> None:
         """Move the agent, growing the sensitization when a salient reward is
-        consumed and counting collected rewards and revisited cells.
+        consumed and counting collected rewards and hazard hits.
 
         Args:
             action: Action to take.
@@ -686,20 +681,18 @@ class TDAgent:
                 self.salient_collected += 1
             else:
                 self.normal_collected += 1
-        self.revisits += state in self.visited
-        self.visited.add(state)
+        if legal and self.world.layout_grid[state] == "*":
+            self.hazard_hits += 1
         self.world.update_state(state)
 
     def reset_episode(self) -> None:
         """Reset the world and the per-episode records."""
         self.world.reset_state()
         self.world.reset_reward()
-        self.errors_history = 0.0
         self.rewards_history = 0.0
         self.salient_collected = 0
         self.normal_collected = 0
-        self.revisits = 0
-        self.visited = {self.world.start_state}
+        self.hazard_hits = 0
         self.error_buffer = [0.0] * len(self.error_buffer)
 
     def simulate(
@@ -720,8 +713,8 @@ class TDAgent:
             record_iterations: Episodes whose steps are recorded in frames.
 
         Returns:
-            Steps, rewards, summed prediction errors, outcome, collected
-            rewards, revisit rate and sensitization of every episode.
+            Reward, outcome, collected rewards and hazard hits of every
+            episode.
         """
         iteration = 0
         step = 0
@@ -737,15 +730,11 @@ class TDAgent:
                 rows.append(
                     {
                         "iteration": iteration,
-                        "steps": step,
                         "reward": self.rewards_history,
-                        "error": self.errors_history,
                         "salient_goal": float(salient_goal),
-                        "timeout": float(not terminal),
                         "salient_boxes": self.salient_collected,
                         "normal_boxes": self.normal_collected,
-                        "revisit_rate": self.revisits / max(step, 1),
-                        "sensitization": self.sensitization,
+                        "hazard_hits": self.hazard_hits,
                     }
                 )
                 self.reset_episode()
@@ -786,8 +775,9 @@ def run_simulation(
         seed: Seed of the random number generator.
 
     Returns:
-        The smoothed metrics of every episode, and the recorded frames of the
-        last episode.
+        The smoothed metrics of every episode, including the share of
+        salient rewards among the collected ones, and the recorded frames of
+        the last episode.
     """
     np.random.seed(seed)
     grid_world = GridWorld(layout=GRID_WORLDS[world])
@@ -805,6 +795,8 @@ def run_simulation(
         .astype("float32")
         .add_prefix("smooth_")
     )
+    collected = smoothed["smooth_salient_boxes"] + smoothed["smooth_normal_boxes"]
+    smoothed["smooth_salient_share"] = smoothed["smooth_salient_boxes"] / collected.where(collected > 0)
     sim_summary = pd.concat([sim_summary[["iteration"]], smoothed], axis=1)
     sim_summary["world"] = world
     sim_summary["agent"] = agent_name
@@ -1290,13 +1282,6 @@ last_episodes = {
 
 ::: {.panel-tabset}
 
-## Steps
-
-```{python}
-fig = plot_metric(seed_summary, "smooth_steps", "Steps", AGENT_STYLES, WORLD_NAMES)
-plt.show()
-```
-
 ## Reward
 
 ```{python}
@@ -1304,14 +1289,7 @@ fig = plot_metric(seed_summary, "smooth_reward", "Reward", AGENT_STYLES, WORLD_N
 plt.show()
 ```
 
-## Error
-
-```{python}
-fig = plot_metric(seed_summary, "smooth_error", "Summed Prediction Error", AGENT_STYLES, WORLD_NAMES)
-plt.show()
-```
-
-## Outcome
+## Salient Goal
 
 ```{python}
 fig = plot_metric(
@@ -1324,52 +1302,29 @@ fig = plot_metric(
 plt.show()
 ```
 
-```{python}
-fig = plot_metric(
-    seed_summary,
-    "smooth_timeout",
-    "Time-out Share",
-    AGENT_STYLES,
-    varying_worlds(seed_summary, "smooth_timeout", WORLD_NAMES),
-)
-plt.show()
-```
-
-## Collected Rewards
+## Salient Rewards
 
 ```{python}
 fig = plot_metric(
     seed_summary,
-    "smooth_salient_boxes",
-    "Salient Rewards",
+    "smooth_salient_share",
+    "Salient Share of Collected Rewards",
     AGENT_STYLES,
-    varying_worlds(seed_summary, "smooth_salient_boxes", WORLD_NAMES),
+    varying_worlds(seed_summary, "smooth_salient_share", WORLD_NAMES),
 )
 plt.show()
 ```
+
+## Hazards
 
 ```{python}
 fig = plot_metric(
     seed_summary,
-    "smooth_normal_boxes",
-    "Non-salient Rewards",
+    "smooth_hazard_hits",
+    "Hazard Hits",
     AGENT_STYLES,
-    varying_worlds(seed_summary, "smooth_normal_boxes", WORLD_NAMES),
+    varying_worlds(seed_summary, "smooth_hazard_hits", WORLD_NAMES),
 )
-plt.show()
-```
-
-## Sensitization
-
-```{python}
-fig = plot_metric(seed_summary, "smooth_sensitization", "Sensitization", AGENT_STYLES, WORLD_NAMES, log_scale=True)
-plt.show()
-```
-
-## Revisits
-
-```{python}
-fig = plot_metric(seed_summary, "smooth_revisit_rate", "Revisit Rate", AGENT_STYLES, WORLD_NAMES)
 plt.show()
 ```
 
