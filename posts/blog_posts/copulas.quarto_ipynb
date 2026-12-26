@@ -1,0 +1,133 @@
+{
+  "cells": [
+    {
+      "cell_type": "markdown",
+      "metadata": {},
+      "source": [
+        "---\n",
+        "title: \"Copulas\"\n",
+        "title-block-banner-color: \"#5465ff\"\n",
+        "title-block-banner: \"#E2FFFF\"\n",
+        "abstract: \"This analysis illustrates how to fit copulas in numpyro\"\n",
+        "authors: Valerio Bonometti\n",
+        "date: 2025-12-30\n",
+        "categories:\n",
+        "  - JAX\n",
+        "  - Numpyro\n",
+        "  - Bayesian Statistics\n",
+        "  - Copulas\n",
+        "toc: true\n",
+        "toc-title: Table of Contents\n",
+        "toc-depth: 4\n",
+        "toc-expand: 4\n",
+        "number-sections: true\n",
+        "html:\n",
+        "    code-fold: true\n",
+        "    page-layout: full\n",
+        "---"
+      ],
+      "id": "ebbc099c"
+    },
+    {
+      "cell_type": "code",
+      "metadata": {},
+      "source": [
+        "#| code-fold: true\n",
+        "#| code-summary: Show supplementary code\n",
+        "\n",
+        "%load_ext watermark\n",
+        "\n",
+        "NUM_CHAINS = 4\n",
+        "\n",
+        "from typing import Dict, Any, Callable, Tuple\n",
+        "\n",
+        "from functools import partial\n",
+        "\n",
+        "import pandas as pd\n",
+        "import numpy as np\n",
+        "\n",
+        "import jax\n",
+        "from jax.typing import ArrayLike\n",
+        "import jax.random as random\n",
+        "from jax import jit\n",
+        "from jax import numpy as jnp\n",
+        "\n",
+        "import numpyro\n",
+        "numpyro.set_host_device_count(NUM_CHAINS)\n",
+        "import numpyro.distributions as dist\n",
+        "from numpyro.infer import (\n",
+        "    MCMC,\n",
+        "    NUTS,\n",
+        "    Predictive\n",
+        ")\n",
+        "\n",
+        "import matplotlib.pyplot as plt\n",
+        "from matplotlib.figure import Figure\n",
+        "from matplotlib import gridspec\n",
+        "\n",
+        "import seaborn as sns"
+      ],
+      "id": "71726958",
+      "execution_count": null,
+      "outputs": []
+    },
+    {
+      "cell_type": "markdown",
+      "metadata": {},
+      "source": [
+        "# Premise\n",
+        "\n",
+        "## What we will cover\n",
+        "\n",
+        "## What we will not cover\n",
+        "\n",
+        "# Introduction\n",
+        "\n",
+        "## Copulas\n",
+        "\n",
+        "## Copulas Application\n",
+        "\n",
+        "# Simulating Data\n"
+      ],
+      "id": "35edd87e"
+    },
+    {
+      "cell_type": "code",
+      "metadata": {},
+      "source": [
+        "mean = jnp.array([0., 0.])\n",
+        "key =   random.PRNGKey(666)\n",
+        "covariance = jnp.array([[1., .3], [.3, 1.]])\n",
+        "X = random.multivariate_normal(\n",
+        "    key,\n",
+        "    mean, \n",
+        "    covariance,\n",
+        "    100\n",
+        ")\n",
+        "plt.grid(alpha=0.5)\n",
+        "plt.scatter(X[:, 0], X[:, 1], facecolor=\"none\", edgecolors=\"red\", s=60)\n",
+        "plt.show()"
+      ],
+      "id": "76fb29d7",
+      "execution_count": null,
+      "outputs": []
+    },
+    {
+      "cell_type": "markdown",
+      "metadata": {},
+      "source": [
+        "# Copulas in Numpyro\n"
+      ],
+      "id": "505b8ff0"
+    }
+  ],
+  "metadata": {
+    "kernelspec": {
+      "display_name": "Python 3",
+      "language": "python",
+      "name": "python3"
+    }
+  },
+  "nbformat": 4,
+  "nbformat_minor": 5
+}
